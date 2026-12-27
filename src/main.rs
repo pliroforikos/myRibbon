@@ -1,0 +1,91 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod config;
+mod icons;
+mod win_shell;
+
+use app::RibbonApp;
+use config::AppConfig;
+use egui::{FontData, FontDefinitions, FontFamily, ViewportBuilder, WindowLevel};
+use std::sync::Arc;
+
+fn main() -> eframe::Result<()> {
+    // Scrub inherited IDE/Electron variables (especially ELECTRON_RUN_AS_NODE=1)
+    // so launching Electron apps (e.g. EduHTML Studio, VS Code, etc.) always opens their GUI!
+    for key in [
+        "ELECTRON_RUN_AS_NODE",
+        "CHROME_CRASHPAD_PIPE_NAME",
+        "VSCODE_IPC_HOOK",
+        "VSCODE_PID",
+        "VSCODE_CWD",
+        "VSCODE_ESM_ENTRYPOINT",
+        "VSCODE_CODE_CACHE_PATH",
+        "VSCODE_CRASH_REPORTER_PROCESS_TYPE",
+        "VSCODE_HANDLES_UNCAUGHT_ERRORS",
+        "VSCODE_NLS_CONFIG",
+    ] {
+        // SAFETY: Called at the very beginning of main() before any threads are spawned.
+        unsafe { std::env::remove_var(key) };
+    }
+
+    let cfg = AppConfig::load();
+    let initial_size = RibbonApp::initial_window_size(&cfg);
+    let level = if cfg.always_on_top {
+        WindowLevel::AlwaysOnTop
+    } else {
+        WindowLevel::Normal
+    };
+
+    let viewport = ViewportBuilder::default()
+        .with_title("myRibbon")
+        .with_inner_size(initial_size)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_window_level(level)
+        .with_icon(icons::generate_window_icon());
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "myRibbon",
+        native_options,
+        Box::new(move |cc| {
+            configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(RibbonApp::new(cfg)))
+        }),
+    )
+}
+
+/// Load Windows Segoe UI (full Greek + Latin + symbols support) as primary UI font.
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "system_ui".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+                prop.insert(0, "system_ui".to_owned());
+            }
+            if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+                mono.push("system_ui".to_owned());
+            }
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}

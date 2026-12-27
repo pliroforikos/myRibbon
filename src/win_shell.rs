@@ -1,0 +1,696 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorWorkArea {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl MonitorWorkArea {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedIcon {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub is_premultiplied: bool,
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows::Win32::Foundation::{
+        BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromPoint, GetMonitorInfoW,
+    };
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Ole::OleInitialize;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, GetProcessId, WaitForInputIdle, WaitForSingleObject,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, IContextMenu,
+        IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, SEE_MASK_NOCLOSEPROCESS,
+        SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+        SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+        ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+        HMENU, IsWindowVisible, PostMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+        TranslateMessage, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+        WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, MSG,
+    };
+    use windows::core::{Interface, PCWSTR, HSTRING};
+
+    const WM_SHOW_CONTEXT_MENU: u32 = WM_USER + 101;
+    const CMD_ID_FIRST: u32 = 1;
+    const CMD_ID_LAST: u32 = 0x7FFF;
+
+    // Thread-local active context menu interfaces so WndProc can forward menu messages
+    // (for owner-drawn icons, "Send to", "Open with", etc.)
+    thread_local! {
+        static ACTIVE_CM2: std::cell::RefCell<Option<IContextMenu2>> = const { std::cell::RefCell::new(None) };
+        static ACTIVE_CM3: std::cell::RefCell<Option<IContextMenu3>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct ContextMenuRequest {
+        path: String,
+        screen_x: i32,
+        screen_y: i32,
+    }
+
+    static MENU_TX: OnceLock<Sender<ContextMenuRequest>> = OnceLock::new();
+    static MENU_HWND: OnceLock<isize> = OnceLock::new();
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    struct FindWindowCtx {
+        target_pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_find_pid_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut FindWindowCtx) };
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid == ctx.target_pid {
+                ctx.found = true;
+                return BOOL(0); // stop enumerating
+            }
+        }
+        BOOL(1)
+    }
+
+    fn process_has_visible_window(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut ctx = FindWindowCtx {
+            target_pid: pid,
+            found: false,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_find_pid_window),
+                LPARAM(&mut ctx as *mut FindWindowCtx as isize),
+            );
+        }
+        ctx.found
+    }
+
+    fn foreground_changed_to_other_app(initial_fg: isize, own_pid: u32) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_val = fg.0 as isize;
+        if fg_val == 0 || fg_val == initial_fg {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        pid != 0 && pid != own_pid
+    }
+
+    /// Launches a Windows application / shortcut and returns an `Arc<AtomicBool>`
+    /// that flips to `true` once the launched app has actually opened its window.
+    pub fn launch_item(path: &str) -> Result<Arc<AtomicBool>, String> {
+        let clean_path = path.trim().trim_matches('"');
+        if clean_path.is_empty() {
+            return Err("Κενή διαδρομή εφαρμογής".to_string());
+        }
+
+        let wide_path = to_wide_null(OsStr::new(clean_path));
+
+        // For direct executables/scripts (not .lnk, which carries its own WorkingDirectory),
+        // set lpDirectory to the executable's own folder just like Windows Explorer does.
+        let p = Path::new(clean_path);
+        let is_lnk = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        let wide_dir = if !is_lnk {
+            p.parent()
+                .filter(|dir| dir.is_dir())
+                .map(|dir| to_wide_null(dir.as_os_str()))
+        } else {
+            None
+        };
+        let lp_dir = wide_dir
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+
+        let initial_fg = unsafe { GetForegroundWindow().0 as isize };
+        let own_pid = unsafe { GetCurrentProcessId() };
+
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: HWND(ptr::null_mut()),
+            lpVerb: PCWSTR::null(),
+            lpFile: PCWSTR(wide_path.as_ptr()),
+            lpParameters: PCWSTR::null(),
+            lpDirectory: lp_dir,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok.is_err() {
+            return Err(format!("Αποτυχία εκκίνησης: {clean_path}"));
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let hproc_raw = sei.hProcess.0 as isize;
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let min_bounce = Duration::from_millis(1150);
+            let max_wait = Duration::from_secs(12);
+
+            if hproc_raw != 0 {
+                let hproc = windows::Win32::Foundation::HANDLE(hproc_raw as *mut std::ffi::c_void);
+                let target_pid = unsafe { GetProcessId(hproc) };
+
+                // Wait briefly for Win32 GUI message loop initialization
+                let _ = unsafe { WaitForInputIdle(hproc, 4000) };
+
+                // Poll until either the launched process shows a visible window,
+                // another app takes foreground (handles launchers/Electron/MSI/single-instance),
+                // or the timeout elapses.
+                let mut exited_at: Option<Instant> = None;
+                while started.elapsed() < max_wait {
+                    if process_has_visible_window(target_pid)
+                        || foreground_changed_to_other_app(initial_fg, own_pid)
+                    {
+                        break;
+                    }
+
+                    // If a launcher stub exited (e.g. MSI or wrapper), wait up to 2.5s more for its child window
+                    let is_exited = unsafe { WaitForSingleObject(hproc, 0) } == WAIT_OBJECT_0;
+                    if is_exited {
+                        let first_exit = *exited_at.get_or_insert_with(Instant::now);
+                        if first_exit.elapsed() > Duration::from_millis(2500) {
+                            break;
+                        }
+                    }
+
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+
+                let _ = unsafe { CloseHandle(hproc) };
+            } else {
+                // No process handle (e.g. Explorer folder / existing single-instance handler)
+                let fallback_max = Duration::from_secs(4);
+                while started.elapsed() < fallback_max {
+                    if foreground_changed_to_other_app(initial_fg, own_pid) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+            }
+
+            // Guarantee at least a brief, clear visual bounce even for instant apps
+            if let Some(rem) = min_bounce.checked_sub(started.elapsed()) {
+                std::thread::sleep(rem);
+            }
+            done_worker.store(true, Ordering::Release);
+        });
+
+        Ok(done)
+    }
+
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_ok() {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn get_monitor_work_area_at(x: i32, y: i32) -> MonitorWorkArea {
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r: RECT = info.rcWork;
+                return MonitorWorkArea {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
+            }
+        }
+        MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    pub fn get_primary_monitor_work_area() -> MonitorWorkArea {
+        get_monitor_work_area_at(0, 0)
+    }
+
+    /// Extract a high-resolution RGBA icon from any Windows file, `.lnk`, `.exe`, `.ico`, or folder
+    /// using `IShellItemImageFactory`.
+    pub fn extract_shell_icon(path: &str, desired_size: i32) -> Option<ExtractedIcon> {
+        if !Path::new(path).exists() {
+            return None;
+        }
+        unsafe {
+            let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = com_init.is_ok();
+
+            let result = (|| -> Option<ExtractedIcon> {
+                let hpath = HSTRING::from(path);
+                let factory: IShellItemImageFactory =
+                    SHCreateItemFromParsingName(&hpath, None).ok()?;
+
+                let size = SIZE {
+                    cx: desired_size,
+                    cy: desired_size,
+                };
+
+                let hbmp: HBITMAP = factory
+                    .GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+                    .or_else(|_| factory.GetImage(size, SIIGBF_RESIZETOFIT))
+                    .ok()?;
+
+                let extracted = hbitmap_to_rgba(hbmp);
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                extracted
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<ExtractedIcon> {
+        let mut bmp = BITMAP::default();
+        let obj_res = unsafe {
+            GetObjectW(
+                HGDIOBJ(hbmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut std::ffi::c_void),
+            )
+        };
+        if obj_res == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            return None;
+        }
+
+        let width = bmp.bmWidth as usize;
+        let height = bmp.bmHeight as usize;
+
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        if hdc.is_invalid() {
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut pixels = vec![0u8; width * height * 4];
+        let lines = unsafe {
+            GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr() as *mut std::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        let _ = unsafe { DeleteDC(hdc) };
+
+        if lines == 0 {
+            return None;
+        }
+
+        // Convert BGRA -> RGBA and detect alpha format
+        let mut any_alpha = false;
+        let mut any_rgb = false;
+        let mut straight_alpha_detected = false;
+
+        for chunk in pixels.chunks_exact_mut(4) {
+            let b = chunk[0];
+            let g = chunk[1];
+            let r = chunk[2];
+            let a = chunk[3];
+            chunk[0] = r;
+            chunk[1] = g;
+            chunk[2] = b;
+            chunk[3] = a;
+
+            if a > 0 {
+                any_alpha = true;
+            }
+            if r > 0 || g > 0 || b > 0 {
+                any_rgb = true;
+            }
+            if r > a || g > a || b > a {
+                straight_alpha_detected = true;
+            }
+        }
+
+        // Legacy 24-bit icons sometimes leave alpha = 0 across the entire bitmap
+        if !any_alpha && any_rgb {
+            for chunk in pixels.chunks_exact_mut(4) {
+                chunk[3] = 255;
+            }
+            straight_alpha_detected = true;
+        }
+
+        Some(ExtractedIcon {
+            width,
+            height,
+            rgba: pixels,
+            is_premultiplied: !straight_alpha_detected,
+        })
+    }
+
+    unsafe extern "system" fn menu_helper_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MENUCHAR => {
+                let handled = ACTIVE_CM3.with(|cell| {
+                    if let Some(cm3) = cell.borrow().as_ref() {
+                        let mut lres = LRESULT(0);
+                        if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres)) }.is_ok() {
+                            return Some(lres);
+                        }
+                    }
+                    None
+                });
+                if let Some(res) = handled {
+                    return res;
+                }
+            }
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM => {
+                let handled = ACTIVE_CM3.with(|cell| {
+                    if let Some(cm3) = cell.borrow().as_ref() {
+                        let mut lres = LRESULT(0);
+                        if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres)) }.is_ok() {
+                            return Some(lres);
+                        }
+                    }
+                    None
+                });
+                if let Some(res) = handled {
+                    return res;
+                }
+                let handled2 = ACTIVE_CM2.with(|cell| {
+                    if let Some(cm2) = cell.borrow().as_ref() {
+                        if unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok() {
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if handled2 {
+                    return LRESULT(0);
+                }
+            }
+            _ => {}
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn ensure_context_menu_thread() {
+        if MENU_TX.get().is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<ContextMenuRequest>();
+        let (ready_tx, ready_rx) = mpsc::channel::<isize>();
+
+        std::thread::Builder::new()
+            .name("win-shell-context-menu".to_string())
+            .spawn(move || unsafe {
+                let _ = OleInitialize(None);
+
+                let class_name = to_wide_null(OsStr::new("MyRibbonShellMenuHelperWnd"));
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(menu_helper_wndproc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+                .unwrap_or(HWND(ptr::null_mut()));
+
+                let _ = ready_tx.send(hwnd.0 as isize);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_SHOW_CONTEXT_MENU {
+                        while let Ok(req) = rx.try_recv() {
+                            show_context_menu_on_sta_thread(hwnd, &req.path, req.screen_x, req.screen_y);
+                        }
+                    } else {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            })
+            .ok();
+
+        if let Ok(hwnd_val) = ready_rx.recv() {
+            let _ = MENU_HWND.set(hwnd_val);
+            let _ = MENU_TX.set(tx);
+        }
+    }
+
+    unsafe fn show_context_menu_on_sta_thread(hwnd: HWND, path: &str, x: i32, y: i32) {
+        if hwnd.0.is_null() || !Path::new(path).exists() {
+            return;
+        }
+
+        let wide_path = to_wide_null(OsStr::new(path));
+        let mut pidl_full: *mut ITEMIDLIST = ptr::null_mut();
+        if unsafe { SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut pidl_full, 0, None) }
+            .is_err()
+            || pidl_full.is_null()
+        {
+            return;
+        }
+
+        let mut pidl_child: *mut ITEMIDLIST = ptr::null_mut();
+        let parent_folder: Result<IShellFolder, _> =
+            unsafe { SHBindToParent(pidl_full, Some(&mut pidl_child)) };
+
+        if let Ok(folder) = parent_folder {
+            if !pidl_child.is_null() {
+                let child_arr = [pidl_child as *const ITEMIDLIST];
+                let cm_res: Result<IContextMenu, _> =
+                    unsafe { folder.GetUIObjectOf(hwnd, &child_arr, None) };
+
+                if let Ok(cm) = cm_res {
+                    let cm2: Option<IContextMenu2> = cm.cast().ok();
+                    let cm3: Option<IContextMenu3> = cm.cast().ok();
+
+                    ACTIVE_CM2.with(|c| *c.borrow_mut() = cm2);
+                    ACTIVE_CM3.with(|c| *c.borrow_mut() = cm3);
+
+                    if let Ok(hmenu) = unsafe { CreatePopupMenu() } {
+                        let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                        let mut flags = CMF_NORMAL;
+                        if shift_down {
+                            flags |= CMF_EXTENDEDVERBS;
+                        }
+
+                        if unsafe { cm.QueryContextMenu(hmenu, 0, CMD_ID_FIRST, CMD_ID_LAST, flags) }
+                            .is_ok()
+                        {
+                            let _ = unsafe { SetForegroundWindow(hwnd) };
+                            let cmd = unsafe {
+                                TrackPopupMenuEx(
+                                    hmenu,
+                                    (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON).0,
+                                    x,
+                                    y,
+                                    hwnd,
+                                    None,
+                                )
+                            };
+                            let _ = unsafe { PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+
+                            if cmd.0 > 0 {
+                                let id_offset = (cmd.0 as u32).saturating_sub(CMD_ID_FIRST) as usize;
+                                let invoke_info = CMINVOKECOMMANDINFOEX {
+                                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                                    fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                                    hwnd,
+                                    lpVerb: windows::core::PCSTR(id_offset as *const u8),
+                                    lpVerbW: PCWSTR(id_offset as *const u16),
+                                    nShow: SW_SHOWNORMAL.0,
+                                    ptInvoke: POINT { x, y },
+                                    ..Default::default()
+                                };
+                                let _ = unsafe {
+                                    cm.InvokeCommand(
+                                        &invoke_info as *const CMINVOKECOMMANDINFOEX as *const _,
+                                    )
+                                };
+                            }
+                        }
+                        let _ = unsafe { DestroyMenu(HMENU(hmenu.0)) };
+                    }
+
+                    ACTIVE_CM2.with(|c| *c.borrow_mut() = None);
+                    ACTIVE_CM3.with(|c| *c.borrow_mut() = None);
+                }
+            }
+        }
+
+        unsafe { CoTaskMemFree(Some(pidl_full as *const std::ffi::c_void)) };
+    }
+
+    pub fn show_windows_context_menu(path: &str) {
+        ensure_context_menu_thread();
+        let (x, y) = get_cursor_pos().unwrap_or((100, 100));
+        if let (Some(tx), Some(&hwnd_val)) = (MENU_TX.get(), MENU_HWND.get()) {
+            let _ = tx.send(ContextMenuRequest {
+                path: path.to_string(),
+                screen_x: x,
+                screen_y: y,
+            });
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut std::ffi::c_void),
+                    WM_SHOW_CONTEXT_MENU,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_impl {
+    use super::*;
+
+    pub fn launch_item(_path: &str) -> Result<Arc<AtomicBool>, String> {
+        Err("Windows only".to_string())
+    }
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+    pub fn get_monitor_work_area_at(_x: i32, _y: i32) -> MonitorWorkArea {
+        MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+    pub fn get_primary_monitor_work_area() -> MonitorWorkArea {
+        get_monitor_work_area_at(0, 0)
+    }
+    pub fn extract_shell_icon(_path: &str, _desired_size: i32) -> Option<ExtractedIcon> {
+        None
+    }
+    pub fn show_windows_context_menu(_path: &str) {}
+}
+
+pub use win_impl::*;
+
+/// Load a custom image file (`.png`, `.ico`, `.jpg`, `.bmp`, `.webp`) or extract the native Windows shell icon.
+pub fn load_app_icon(app_path: &str, custom_icon_path: Option<&str>) -> Option<ExtractedIcon> {
+    if let Some(custom) = custom_icon_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            // Try loading as an image first (PNG, ICO, JPG, etc.)
+            if let Ok(img) = image::open(trimmed) {
+                let rgba = img.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                return Some(ExtractedIcon {
+                    width: w as usize,
+                    height: h as usize,
+                    rgba: rgba.into_raw(),
+                    is_premultiplied: false,
+                });
+            }
+            // Fallback: extract shell icon from the custom icon path (e.g. an .exe or .dll)
+            if let Some(icon) = extract_shell_icon(trimmed, 128) {
+                return Some(icon);
+            }
+        }
+    }
+
+    extract_shell_icon(app_path, 128)
+}
