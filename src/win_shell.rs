@@ -643,27 +643,432 @@ mod win_impl {
 #[cfg(not(windows))]
 mod win_impl {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
-    pub fn launch_item(_path: &str) -> Result<Arc<AtomicBool>, String> {
-        Err("Windows only".to_string())
+    #[derive(Default)]
+    struct DesktopEntryInfo {
+        exec: Option<String>,
+        icon: Option<String>,
+        work_dir: Option<String>,
     }
-    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+
+    fn parse_desktop_file(path: &Path) -> Option<DesktopEntryInfo> {
+        let content = fs::read_to_string(path).ok()?;
+        let mut in_main_section = false;
+        let mut info = DesktopEntryInfo::default();
+
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_main_section = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_main_section {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().to_string();
+                match key {
+                    "Exec" if info.exec.is_none() => info.exec = Some(val),
+                    "Icon" if info.icon.is_none() => info.icon = Some(val),
+                    "Path" if info.work_dir.is_none() => info.work_dir = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        Some(info)
+    }
+
+    fn split_exec_args(exec_line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+
+        for ch in exec_line.chars() {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if !in_single => escaped = true,
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                c if c.is_whitespace() && !in_single && !in_double => {
+                    if !cur.is_empty() {
+                        args.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            args.push(cur);
+        }
+
+        // Remove Freedesktop Exec field codes (%u, %U, %f, %F, %i, %c, %k, etc.)
+        args.into_iter()
+            .filter(|a| !(a.starts_with('%') && a.len() == 2))
+            .collect()
+    }
+
+    fn active_x11_window_id() -> Option<String> {
+        let out = Command::new("xdotool")
+            .arg("getactivewindow")
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
         None
     }
+
+    pub fn launch_item(path: &str) -> Result<Arc<AtomicBool>, String> {
+        let clean = path.trim().trim_matches('"');
+        if clean.is_empty() {
+            return Err("Κενή διαδρομή εφαρμογής".to_string());
+        }
+        let p = Path::new(clean);
+        let initial_win = active_x11_window_id();
+
+        let spawned = if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("desktop"))
+            .unwrap_or(false)
+        {
+            if let Some(info) = parse_desktop_file(p) {
+                if let Some(exec_line) = info.exec {
+                    let parts = split_exec_args(&exec_line);
+                    if let Some((cmd, args)) = parts.split_first() {
+                        let mut c = Command::new(cmd);
+                        c.args(args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        if let Some(wd) = info.work_dir {
+                            if Path::new(&wd).is_dir() {
+                                c.current_dir(wd);
+                            }
+                        }
+                        c.spawn().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                Command::new("gio")
+                    .args(["launch", clean])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+            .or_else(|| {
+                Command::new("xdg-open")
+                    .arg(clean)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+        } else {
+            // Try direct executable first; if that fails (e.g. document/folder/URL), use xdg-open
+            let direct = if p.is_file() {
+                let mut c = Command::new(clean);
+                c.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                    c.current_dir(parent);
+                }
+                c.spawn().ok()
+            } else {
+                None
+            };
+            direct.or_else(|| {
+                Command::new("xdg-open")
+                    .arg(clean)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            })
+        };
+
+        if spawned.is_none() {
+            return Err(format!("Αποτυχία εκκίνησης: {clean}"));
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let min_bounce = Duration::from_millis(1200);
+            let max_wait = Duration::from_millis(4500);
+
+            if let Some(init_id) = initial_win {
+                while started.elapsed() < max_wait {
+                    if let Some(now_id) = active_x11_window_id() {
+                        if now_id != init_id {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(90));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1600));
+            }
+
+            if let Some(rem) = min_bounce.checked_sub(started.elapsed()) {
+                std::thread::sleep(rem);
+            }
+            done_worker.store(true, Ordering::Release);
+        });
+
+        Ok(done)
+    }
+
+    pub fn open_containing_folder(path: &str) {
+        let p = Path::new(path.trim().trim_matches('"'));
+        let target = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        let _ = Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    pub fn get_cursor_pos() -> Option<(i32, i32)> {
+        let out = Command::new("xdotool")
+            .args(["getmouselocation", "--shell"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut x: Option<i32> = None;
+        let mut y: Option<i32> = None;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("X=") {
+                x = v.trim().parse().ok();
+            } else if let Some(v) = line.strip_prefix("Y=") {
+                y = v.trim().parse().ok();
+            }
+        }
+        Some((x?, y?))
+    }
+
+    fn query_x11_work_area() -> Option<MonitorWorkArea> {
+        let out = Command::new("xprop")
+            .args(["-root", "_NET_WORKAREA"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rhs = text.split_once('=')?.1;
+        let nums: Vec<i32> = rhs
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i32>().ok())
+            .collect();
+        if nums.len() >= 4 && nums[2] > 200 && nums[3] > 200 {
+            return Some(MonitorWorkArea {
+                left: nums[0],
+                top: nums[1],
+                right: nums[0] + nums[2],
+                bottom: nums[1] + nums[3],
+            });
+        }
+        None
+    }
+
     pub fn get_monitor_work_area_at(_x: i32, _y: i32) -> MonitorWorkArea {
-        MonitorWorkArea {
+        query_x11_work_area().unwrap_or(MonitorWorkArea {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1040,
-        }
+        })
     }
+
     pub fn get_primary_monitor_work_area() -> MonitorWorkArea {
         get_monitor_work_area_at(0, 0)
     }
-    pub fn extract_shell_icon(_path: &str, _desired_size: i32) -> Option<ExtractedIcon> {
+
+    fn rasterize_svg(path: &Path, desired_size: u32) -> Option<ExtractedIcon> {
+        let data = fs::read(path).ok()?;
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(desired_size, desired_size)?;
+
+        let size = tree.size();
+        let sx = desired_size as f32 / size.width().max(1.0);
+        let sy = desired_size as f32 / size.height().max(1.0);
+        let scale = sx.min(sy);
+        let tx = (desired_size as f32 - size.width() * scale) * 0.5;
+        let ty = (desired_size as f32 - size.height() * scale) * 0.5;
+        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+        Some(ExtractedIcon {
+            width: desired_size as usize,
+            height: desired_size as usize,
+            rgba: pixmap.take(),
+            is_premultiplied: true,
+        })
+    }
+
+    fn load_image_or_svg(path: &Path, desired_size: i32) -> Option<ExtractedIcon> {
+        if !path.is_file() {
+            return None;
+        }
+        let is_svg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
+            .unwrap_or(false);
+        if is_svg {
+            return rasterize_svg(path, desired_size.clamp(32, 256) as u32);
+        }
+        let img = image::open(path).ok()?;
+        let rgba = img.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        Some(ExtractedIcon {
+            width: w as usize,
+            height: h as usize,
+            rgba: rgba.into_raw(),
+            is_premultiplied: false,
+        })
+    }
+
+    fn resolve_freedesktop_icon(icon_name: &str) -> Option<PathBuf> {
+        let direct = Path::new(icon_name);
+        if direct.is_absolute() && direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+
+        let mut roots = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".local/share/icons"));
+            roots.push(home.join(".icons"));
+        }
+        roots.push(PathBuf::from("/usr/share/icons"));
+        roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
+        roots.push(PathBuf::from("/usr/local/share/icons"));
+
+        let themes = ["Yaru", "Papirus", "breeze", "Adwaita", "hicolor"];
+        let sizes = ["256x256", "128x128", "96x96", "64x64", "48x48", "scalable"];
+        let cats = ["apps", "categories", "places", "mimetypes"];
+        let exts = ["png", "svg", "xpm"];
+
+        for root in &roots {
+            if !root.is_dir() {
+                continue;
+            }
+            for theme in themes {
+                let theme_dir = root.join(theme);
+                if !theme_dir.is_dir() {
+                    continue;
+                }
+                for sz in sizes {
+                    for cat in cats {
+                        let base = theme_dir.join(sz).join(cat);
+                        if !base.is_dir() {
+                            continue;
+                        }
+                        for ext in exts {
+                            let candidate = base.join(format!("{icon_name}.{ext}"));
+                            if candidate.is_file() {
+                                return Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check /usr/share/pixmaps
+        let pixmaps = Path::new("/usr/share/pixmaps");
+        if pixmaps.is_dir() {
+            for ext in exts {
+                let candidate = pixmaps.join(format!("{icon_name}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            let exact = pixmaps.join(icon_name);
+            if exact.is_file() {
+                return Some(exact);
+            }
+        }
+
         None
     }
+
+    pub fn extract_shell_icon(path: &str, desired_size: i32) -> Option<ExtractedIcon> {
+        let p = Path::new(path.trim().trim_matches('"'));
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("desktop"))
+            .unwrap_or(false)
+        {
+            let info = parse_desktop_file(p)?;
+            let icon_ref = info.icon?;
+            let icon_path = resolve_freedesktop_icon(&icon_ref)?;
+            return load_image_or_svg(&icon_path, desired_size);
+        }
+
+        // Direct image / svg file
+        if let Some(icon) = load_image_or_svg(p, desired_size) {
+            return Some(icon);
+        }
+
+        // Try matching executable stem against Freedesktop icon themes
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let lower = stem.to_lowercase();
+            if let Some(icon_path) =
+                resolve_freedesktop_icon(stem).or_else(|| resolve_freedesktop_icon(&lower))
+            {
+                return load_image_or_svg(&icon_path, desired_size);
+            }
+        }
+
+        None
+    }
+
+    #[allow(dead_code)]
     pub fn show_windows_context_menu(_path: &str) {}
 }
 

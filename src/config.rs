@@ -216,7 +216,8 @@ impl AppConfig {
     }
 }
 
-/// Pre-populate with the 7 desktop applications shown in the user's screenshot.
+/// Pre-populate with the 7 desktop applications shown in the user's screenshot on Windows.
+#[cfg(windows)]
 fn default_initial_apps() -> Vec<AppEntry> {
     let candidates: [(&str, &[&str]); 7] = [
         (
@@ -288,6 +289,86 @@ fn default_initial_apps() -> Vec<AppEntry> {
     entries
 }
 
+/// Auto-discover common installed Linux desktop applications on first launch.
+#[cfg(not(windows))]
+fn default_initial_apps() -> Vec<AppEntry> {
+    let candidates: [(&str, &[&str]); 7] = [
+        (
+            "Firefox",
+            &[
+                "/usr/share/applications/firefox.desktop",
+                "/var/lib/snapd/desktop/applications/firefox_firefox.desktop",
+                "/usr/share/applications/firefox-esr.desktop",
+            ],
+        ),
+        (
+            "Chromium / Chrome",
+            &[
+                "/usr/share/applications/google-chrome.desktop",
+                "/usr/share/applications/chromium.desktop",
+                "/usr/share/applications/chromium-browser.desktop",
+            ],
+        ),
+        (
+            "Files",
+            &[
+                "/usr/share/applications/org.gnome.Nautilus.desktop",
+                "/usr/share/applications/org.kde.dolphin.desktop",
+                "/usr/share/applications/thunar.desktop",
+                "/usr/share/applications/nemo.desktop",
+            ],
+        ),
+        (
+            "Terminal",
+            &[
+                "/usr/share/applications/org.gnome.Terminal.desktop",
+                "/usr/share/applications/org.kde.konsole.desktop",
+                "/usr/share/applications/xfce4-terminal.desktop",
+                "/usr/share/applications/kitty.desktop",
+            ],
+        ),
+        (
+            "VS Code",
+            &[
+                "/usr/share/applications/code.desktop",
+                "/usr/share/applications/codium.desktop",
+            ],
+        ),
+        (
+            "Text Editor",
+            &[
+                "/usr/share/applications/org.gnome.TextEditor.desktop",
+                "/usr/share/applications/org.gnome.gedit.desktop",
+                "/usr/share/applications/org.kde.kate.desktop",
+            ],
+        ),
+        (
+            "Calculator",
+            &[
+                "/usr/share/applications/org.gnome.Calculator.desktop",
+                "/usr/share/applications/org.kde.kcalc.desktop",
+            ],
+        ),
+    ];
+
+    let mut entries = Vec::new();
+    let mut id = 1u64;
+
+    for (name, paths) in candidates {
+        if let Some(chosen) = paths.iter().copied().find(|p| Path::new(p).exists()) {
+            entries.push(AppEntry {
+                id,
+                name: name.to_string(),
+                path: chosen.to_string(),
+                custom_icon_path: None,
+            });
+            id += 1;
+        }
+    }
+
+    entries
+}
+
 pub fn rgba_to_color32(c: [u8; 4]) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
@@ -302,23 +383,27 @@ mod tests {
     use crate::win_shell;
 
     #[test]
-    fn default_apps_exist_and_extract_icons() {
-        let cfg = AppConfig::default();
-        assert_eq!(cfg.apps.len(), 7);
-        for app in &cfg.apps {
-            let extracted = win_shell::load_app_icon(&app.path, app.custom_icon_path.as_deref());
-            assert!(
-                extracted.is_some(),
-                "Failed to extract icon for {} ({})",
-                app.name,
-                app.path
-            );
+    fn bundled_assets_load_as_icons() {
+        for asset in ["assets/myRibbon.png", "assets/myRibbon.ico"] {
+            let extracted = win_shell::load_app_icon(asset, Some(asset));
+            assert!(extracted.is_some(), "Failed to load icon asset {asset}");
             let icon = extracted.unwrap();
             assert!(icon.width > 0 && icon.height > 0);
             assert_eq!(icon.rgba.len(), icon.width * icon.height * 4);
-            let non_zero_alpha = icon.rgba.chunks_exact(4).any(|p| p[3] > 0);
-            assert!(non_zero_alpha, "Icon for {} is completely transparent", app.name);
+            assert!(
+                icon.rgba.chunks_exact(4).any(|p| p[3] > 0),
+                "Icon asset {asset} is completely transparent"
+            );
         }
+    }
+
+    #[test]
+    fn config_roundtrip_serialization() {
+        let cfg = AppConfig::default();
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed.edge, cfg.edge);
+        assert_eq!(parsed.theme_mode, cfg.theme_mode);
     }
 
     #[test]

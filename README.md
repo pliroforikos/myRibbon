@@ -1,28 +1,40 @@
 # myRibbon
 
-A lightweight, macOS/iMac-style customizable application launcher dock for Windows, built in **Rust** (`eframe` / `egui` + Win32 Shell API).
+A lightweight, macOS/iMac-style customizable application launcher dock for **Windows** and **Linux**, built in **Rust** (`eframe` / `egui`).
 
 ## Features
 - **macOS-style semi-transparent dock** with rounded corners, hover magnification wave, and smooth parabolic launch bounce until the target app opens.
 - **Dockable to any screen edge** (`Top`, `Bottom`, `Left`, `Right`) — drag the 6-dot handle to any screen edge or choose in Settings; automatically switches between horizontal and vertical layouts.
-- **Native Windows Explorer Right-Click Menu** (`IContextMenu` / `IContextMenu2` / `IContextMenu3`) on every icon (Open, Run as administrator, Open file location, Properties, etc.).
-- **Built-in Icon & App Manager**: Add/edit/reorder/remove applications (`.exe`, `.lnk`, `.bat`, `.url`, etc.), pick custom icons (`.png`, `.ico`, `.jpg`), or drag-and-drop shortcuts directly onto the dock.
+- **Right-Click Context Menu**:
+  - **Windows**: Authentic Windows Explorer context menu (`IContextMenu` / `IContextMenu2` / `IContextMenu3` — Open, Run as administrator, Open file location, Properties, etc.).
+  - **Linux**: Desktop action menu (Open, Open folder, Copy path, Edit).
+- **Built-in Icon & App Manager**: Add/edit/reorder/remove applications (`.exe`, `.lnk`, `.desktop`, `.AppImage`, scripts, etc.), auto-extract native icons (including PNG & SVG Freedesktop icon themes on Linux), pick custom icons, or drag-and-drop directly onto the dock.
 - **Customizable Themes & Sizes**: Dark and Light modes, custom RGBA colors, background opacity slider, and resizable icons (`28 px` – `96 px`, or `Ctrl` + scroll wheel).
 - **Quick Window Controls**: Settings & Icons, Pin Always-on-Top, Minimize, and Close.
 
+## Installation
+
+### Windows
+Download and run `myRibbon-Setup-0.1.0.exe` from [Releases](https://github.com/pliroforikos/myRibbon/releases).
+
+### Linux (Debian / Ubuntu / Mint / Pop!_OS)
+Download `myRibbon_0.1.0_amd64.deb` from [Releases](https://github.com/pliroforikos/myRibbon/releases) and install:
+
+```bash
+sudo apt install ./myRibbon_0.1.0_amd64.deb
+```
+
+### Linux (Any Distribution — Portable `.tar.gz`)
+Download `myRibbon-linux-x86_64-0.1.0.tar.gz` from [Releases](https://github.com/pliroforikos/myRibbon/releases):
+
+```bash
+tar -xzf myRibbon-linux-x86_64-0.1.0.tar.gz
+cd myRibbon-linux-x86_64-0.1.0
+./install.sh            # or ./install.sh --autostart
+```
+
 ## Build from Source
 
-```powershell
+```bash
 cargo build --release
 ```
-
-The executable is built at `target\release\my_ribbon.exe`.
-
-## Build Windows Setup Installer (Inno Setup 6)
-
-```powershell
-cargo build --release
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\myRibbon.iss
-```
-
-This generates `dist\myRibbon-Setup-0.1.0.exe`.

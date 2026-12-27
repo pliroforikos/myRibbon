@@ -143,6 +143,17 @@ impl RibbonApp {
         // Snap/reposition docked window to active edge & monitor work area
         if self.needs_reposition && !self.dragging {
             let ppp = ctx.pixels_per_point().max(0.5);
+            #[cfg(not(windows))]
+            if let Some(mon_size) = ctx.input(|i| i.viewport().monitor_size) {
+                if self.active_monitor.right == 1920 && self.active_monitor.bottom == 1040 {
+                    self.active_monitor = MonitorWorkArea {
+                        left: 0,
+                        top: 0,
+                        right: (mon_size.x * ppp).round() as i32,
+                        bottom: (mon_size.y * ppp).round() as i32,
+                    };
+                }
+            }
             let target_pos = compute_docked_outer_position(
                 self.active_monitor,
                 self.config.edge,
@@ -299,11 +310,16 @@ impl RibbonApp {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
                 if grip_resp.drag_started() {
-                    self.dragging = true;
-                    if let Some(ptr) = ctx.pointer_interact_pos() {
-                        self.drag_grab_offset = ptr.to_vec2();
+                    if win_shell::get_cursor_pos().is_some() {
+                        self.dragging = true;
+                        if let Some(ptr) = ctx.pointer_interact_pos() {
+                            self.drag_grab_offset = ptr.to_vec2();
+                        } else {
+                            self.drag_grab_offset = pill_rect.center().to_vec2();
+                        }
                     } else {
-                        self.drag_grab_offset = pill_rect.center().to_vec2();
+                        // Wayland fallback where global cursor position isn't exposed
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                 }
                 if grip_resp.hovered() && !self.dragging {
@@ -349,6 +365,7 @@ impl RibbonApp {
                 self.icon_cache.retain_ids(&app_ids);
 
                 let mut app_to_launch: Option<(u64, String, String)> = None;
+                #[cfg(windows)]
                 let mut app_for_context_menu: Option<String> = None;
 
                 if self.config.apps.is_empty() {
@@ -526,10 +543,39 @@ impl RibbonApp {
                             app_to_launch = Some((app.id, app.name.clone(), app.path.clone()));
                         }
 
-                        // Right click -> native Windows Explorer context menu!
+                        // Right click -> native Windows Explorer context menu (Windows)
+                        // or native-style desktop action menu (Linux)
+                        #[cfg(windows)]
                         if resp.secondary_clicked() {
                             app_for_context_menu = Some(app.path.clone());
                         }
+                        #[cfg(not(windows))]
+                        resp.context_menu(|ui| {
+                            if ui.button("Άνοιγμα").clicked() {
+                                app_to_launch = Some((app.id, app.name.clone(), app.path.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Άνοιγμα φακέλου").clicked() {
+                                win_shell::open_containing_folder(&app.path);
+                                ui.close_menu();
+                            }
+                            if ui.button("Αντιγραφή διαδρομής").clicked() {
+                                ui.ctx().copy_text(app.path.clone());
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Επεξεργασία...").clicked() {
+                                self.manager_open = true;
+                                self.manager_tab = ManagerTab::Icons;
+                                self.editor_draft = Some(AppEditorDraft {
+                                    editing_id: Some(app.id),
+                                    name: app.name.clone(),
+                                    path: app.path.clone(),
+                                    custom_icon_path: app.custom_icon_path.clone().unwrap_or_default(),
+                                });
+                                ui.close_menu();
+                            }
+                        });
                     }
                 }
 
@@ -551,6 +597,7 @@ impl RibbonApp {
                         }
                     }
                 }
+                #[cfg(windows)]
                 if let Some(path) = app_for_context_menu {
                     win_shell::show_windows_context_menu(&path);
                 }
@@ -865,7 +912,7 @@ impl RibbonApp {
                     .set_title("Επιλογή εφαρμογής ή συντόμευσης")
                     .add_filter(
                         "Εφαρμογές & Συντομεύσεις",
-                        &["lnk", "exe", "bat", "cmd", "url", "msi"],
+                        &["lnk", "exe", "bat", "cmd", "url", "msi", "desktop", "AppImage", "sh"],
                     )
                     .add_filter("Όλα τα αρχεία", &["*"])
                     .pick_file()
@@ -953,7 +1000,7 @@ impl RibbonApp {
                                         .set_title("Επιλογή αρχείου εφαρμογής")
                                         .add_filter(
                                             "Εφαρμογές & Συντομεύσεις",
-                                            &["lnk", "exe", "bat", "cmd", "url"],
+                                            &["lnk", "exe", "bat", "cmd", "url", "desktop", "AppImage", "sh"],
                                         )
                                         .add_filter("Όλα τα αρχεία", &["*"])
                                         .pick_file()
@@ -981,7 +1028,7 @@ impl RibbonApp {
                                         .set_title("Επιλογή εικονιδίου")
                                         .add_filter(
                                             "Εικονίδια & Εικόνες",
-                                            &["png", "ico", "jpg", "jpeg", "webp", "bmp", "exe"],
+                                            &["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "exe"],
                                         )
                                         .pick_file()
                                     {

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=myRibbon
+Comment=macOS/iMac-style customizable application launcher dock
+Exec=my_ribbon
+Icon=myRibbon
+Terminal=false
+Categories=Utility;DesktopUtility;
+StartupNotify=false
+Keywords=dock;launcher;ribbon;panel;

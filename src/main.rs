@@ -61,14 +61,26 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Load Windows Segoe UI (full Greek + Latin + symbols support) as primary UI font.
+/// Load a system UI font with full Greek + Latin + symbols support.
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
+    #[cfg(windows)]
     let candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+
+    #[cfg(not(windows))]
+    let candidates = [
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     ];
 
     for path in candidates {
