@@ -1,0 +1,85 @@
+name: Build & Release Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach Linux packages to (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libssl-dev \
+            dpkg
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build Linux release binary
+        run: cargo build --release
+
+      - name: Package .deb and .tar.gz
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)
+          mkdir -p dist
+
+          # Ensure unix LF line endings & executable bits
+          sed -i 's/\r$//' installer/linux/*.sh installer/linux/*.desktop
+          chmod +x installer/linux/*.sh
+
+          # 1. Build Debian/Ubuntu .deb package
+          ./installer/linux/build-deb.sh "$VERSION"
+
+          # 2. Build portable .tar.gz archive for any Linux distribution
+          TAR_STAGE="dist/myRibbon-linux-x86_64-${VERSION}"
+          mkdir -p "$TAR_STAGE"
+          cp target/release/my_ribbon "$TAR_STAGE/"
+          cp assets/myRibbon.png "$TAR_STAGE/"
+          cp installer/linux/myRibbon.desktop "$TAR_STAGE/"
+          cp installer/linux/install.sh "$TAR_STAGE/"
+          cp installer/linux/uninstall.sh "$TAR_STAGE/"
+          chmod +x "$TAR_STAGE/my_ribbon" "$TAR_STAGE/install.sh" "$TAR_STAGE/uninstall.sh"
+          tar -czf "dist/myRibbon-linux-x86_64-${VERSION}.tar.gz" -C dist "myRibbon-linux-x86_64-${VERSION}"
+          rm -rf "$TAR_STAGE"
+
+          ls -lh dist/
+
+      - name: Upload Linux packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0' }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.deb dist/*.tar.gz --clobber
+          else
+            gh release create "$TAG" dist/*.deb dist/*.tar.gz \
+              --title "myRibbon $TAG" \
+              --notes "Cross-platform release of myRibbon (Windows & Linux)."
+          fi
