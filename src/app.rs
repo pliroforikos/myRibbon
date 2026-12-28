@@ -730,12 +730,13 @@ impl RibbonApp {
                         FanAction::Close,
                     ];
 
-                    // Arc angles (in degrees) tailored per dock edge so the fan always blooms inward
+                    // Arc angles (in degrees) bloom AWAY from the app icons with clean non-overlapping spacing
+                    // Bottom/Top: open to the right of the gear; Left/Right: open below & inward from the gear
                     let angles_deg: [f32; 4] = match self.config.edge {
-                        DockEdge::Bottom => [-164.0, -135.0, -106.0, -76.0],
-                        DockEdge::Top => [164.0, 135.0, 106.0, 76.0],
-                        DockEdge::Left => [-74.0, -45.0, -16.0, 14.0],
-                        DockEdge::Right => [-106.0, -135.0, -164.0, 166.0],
+                        DockEdge::Bottom => [-96.0, -62.0, -28.0, 6.0],
+                        DockEdge::Top => [96.0, 62.0, 28.0, -6.0],
+                        DockEdge::Left => [-6.0, 28.0, 62.0, 96.0],
+                        DockEdge::Right => [-174.0, 152.0, 118.0, 84.0],
                     };
 
                     let p = self.fan_progress;
@@ -1740,7 +1741,7 @@ fn compute_dock_geometry(config: &AppConfig, fan_active: bool) -> DockGeometry {
     let mag_extra = (icon_size * (config.magnification - 1.0)).ceil().max(4.0);
     let bounce_headroom = (icon_size * 0.42).clamp(14.0, 24.0);
 
-    let fan_radius = (icon_size * 0.95).clamp(48.0, 62.0);
+    let fan_radius = (icon_size * 1.15).clamp(56.0, 68.0);
     let fan_btn_size = 30.0_f32;
 
     let mut anim_headroom = (mag_extra + bounce_headroom * 0.75).max(bounce_headroom + 6.0);
@@ -1788,7 +1789,11 @@ fn compute_dock_geometry(config: &AppConfig, fan_active: bool) -> DockGeometry {
     if horizontal {
         let inward_headroom = anim_headroom + 34.0;
         let left_margin = 28.0f32;
-        let right_margin = if fan_active { 46.0f32 } else { 28.0f32 };
+        let right_margin = if fan_active {
+            fan_radius + fan_btn_size + 18.0
+        } else {
+            28.0f32
+        };
 
         let win_w = pill_main + left_margin + right_margin;
         let win_h = pill_cross + inward_headroom + shadow_margin;
@@ -1838,7 +1843,11 @@ fn compute_dock_geometry(config: &AppConfig, fan_active: bool) -> DockGeometry {
         // Vertical dock (Left or Right)
         let inward_headroom = anim_headroom + 14.0;
         let top_tooltip_margin = 44.0f32;
-        let bottom_margin = if fan_active { 42.0f32 } else { shadow_margin };
+        let bottom_margin = if fan_active {
+            fan_radius + fan_btn_size + 18.0
+        } else {
+            shadow_margin
+        };
 
         let win_w = (pill_cross + inward_headroom + shadow_margin).max(96.0);
         let win_h = pill_main + top_tooltip_margin + bottom_margin;
