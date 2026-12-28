@@ -180,19 +180,31 @@ impl RibbonApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() {
-            return;
+        let mut raw_paths: Vec<String> = Vec::new();
+
+        // 1. Native Win32 IDropTarget queue (Windows)
+        for p in win_shell::take_native_dropped_paths() {
+            raw_paths.push(p.to_string_lossy().to_string());
         }
-        let mut added = 0usize;
+
+        // 2. Standard egui/winit dropped_files (Linux / fallback)
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
-                let raw = path.to_string_lossy().to_string();
-                let resolved = win_shell::resolve_shortcut_target(&raw);
-                self.config
-                    .add_app(resolved.name, resolved.path, resolved.custom_icon_path);
-                added += 1;
+                raw_paths.push(path.to_string_lossy().to_string());
             }
+        }
+
+        if raw_paths.is_empty() {
+            return;
+        }
+
+        let mut added = 0usize;
+        for raw in raw_paths {
+            let resolved = win_shell::resolve_shortcut_target(&raw);
+            self.config
+                .add_app(resolved.name, resolved.path, resolved.custom_icon_path);
+            added += 1;
         }
         if added > 0 {
             self.save_config();
@@ -326,6 +338,29 @@ impl RibbonApp {
 
                 // Clean borderless semi-transparent macOS-style rounded pill background
                 painter.rect_filled(pill_rect, CornerRadius::same(cr), dock_bg);
+
+                // Visual drop-zone highlight whenever a file/shortcut is dragged over the Ribbon!
+                let drag_hovering = win_shell::is_native_drag_hovering()
+                    || ctx.input(|i| !i.raw.hovered_files.is_empty());
+                if drag_hovering {
+                    let drop_tint = Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        42,
+                    );
+                    painter.rect_filled(pill_rect, CornerRadius::same(cr), drop_tint);
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(cr),
+                        Stroke::new(2.0_f32, accent),
+                        StrokeKind::Inside,
+                    );
+                    hovered_tooltip = Some((
+                        "+ Αφήστε εδώ για προσθήκη στο Ribbon".to_string(),
+                        pill_rect.center(),
+                    ));
+                }
 
                 // Drag interaction ONLY on the dedicated drag grip (6 dots) so clicking icons never triggers accidental drag!
                 let grip_resp = ui.interact(

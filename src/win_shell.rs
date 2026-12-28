@@ -1,8 +1,24 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
+
+static DROPPED_PATHS_QUEUE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static DRAG_HOVERING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_native_drag_hovering() -> bool {
+    DRAG_HOVERING.load(Ordering::Acquire)
+}
+
+pub fn take_native_dropped_paths() -> Vec<PathBuf> {
+    if let Some(q) = DROPPED_PATHS_QUEUE.get() {
+        if let Ok(mut guard) = q.lock() {
+            return std::mem::take(&mut *guard);
+        }
+    }
+    Vec::new()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorWorkArea {
@@ -43,7 +59,7 @@ mod win_impl {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows::Win32::Foundation::{
-        BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
+        BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -52,32 +68,42 @@ mod win_impl {
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+        CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT, FORMATETC, IDataObject, IPersistFile,
+        STGM_READ, TYMED_HGLOBAL,
     };
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Ole::OleInitialize;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::{
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
+        OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::System::Threading::{
         GetCurrentProcessId, GetProcessId, WaitForInputIdle, WaitForSingleObject,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, IContextMenu,
-        IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, IShellLinkW,
-        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName,
-        SHELLEXECUTEINFOW, SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+        CIDA, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
+        DragQueryFileW, HDROP, IContextMenu, IContextMenu2, IContextMenu3, ILCombine, ILFree,
+        IShellFolder, IShellItemImageFactory, IShellLinkW, SEE_MASK_NOCLOSEPROCESS,
+        SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+        SHGetPathFromIDListW, SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
         SIIGBF_RESIZETOFIT, ShellExecuteExW, ShellLink,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-        HMENU, IsWindowVisible, PostMessageW, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
-        TranslateMessage, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
-        WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, MSG,
+        ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow,
+        GetMessageW, GetWindowThreadProcessId, HMENU, IsWindowVisible, MSG, MSGFLT_ALLOW,
+        PostMessageW, RegisterClassW, SW_SHOWNORMAL,
+        SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+        TrackPopupMenuEx, TranslateMessage, WM_COPYDATA, WM_DRAWITEM, WM_DROPFILES,
+        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WM_USER, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::{Interface, PCWSTR, HSTRING};
+    use windows::core::{HSTRING, Interface, PCWSTR, implement};
 
     const WM_SHOW_CONTEXT_MENU: u32 = WM_USER + 101;
     const CMD_ID_FIRST: u32 = 1;
@@ -815,6 +841,232 @@ mod win_impl {
             }
         }
     }
+
+    // ========================================================================
+    // Native COM-compliant Windows IDropTarget (replaces winit's buggy handler)
+    // Supports CF_HDROP + Shell IDList Array (Desktop/Explorer/Start shortcuts)
+    // ========================================================================
+
+    #[implement(IDropTarget)]
+    struct NativeDropTarget {
+        egui_ctx: egui::Context,
+        cf_shell_idlist: u16,
+        can_accept: AtomicBool,
+    }
+
+    impl NativeDropTarget {
+        fn hdrop_format() -> FORMATETC {
+            FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            }
+        }
+
+        fn shell_idlist_format(&self) -> FORMATETC {
+            FORMATETC {
+                cfFormat: self.cf_shell_idlist,
+                ptd: ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            }
+        }
+
+        fn accepts_data(&self, data_obj: &IDataObject) -> bool {
+            let f_hdrop = Self::hdrop_format();
+            if unsafe { data_obj.QueryGetData(&f_hdrop) }.is_ok() {
+                return true;
+            }
+            if self.cf_shell_idlist != 0 {
+                let f_idlist = self.shell_idlist_format();
+                if unsafe { data_obj.QueryGetData(&f_idlist) }.is_ok() {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn extract_paths(&self, data_obj: &IDataObject) -> Vec<PathBuf> {
+            let mut paths = Vec::new();
+
+            // 1. Primary: CF_HDROP (Explorer files, Desktop icons, .lnk shortcuts, folders)
+            let f_hdrop = Self::hdrop_format();
+            if let Ok(mut medium) = unsafe { data_obj.GetData(&f_hdrop) } {
+                unsafe {
+                    let hdrop = HDROP(medium.u.hGlobal.0);
+                    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, None);
+                        if len > 0 {
+                            let mut buf = vec![0u16; (len as usize) + 1];
+                            let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                            if copied > 0 {
+                                let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                                if !s.is_empty() {
+                                    paths.push(PathBuf::from(s));
+                                }
+                            }
+                        }
+                    }
+                    ReleaseStgMedium(&mut medium);
+                }
+            }
+
+            if !paths.is_empty() || self.cf_shell_idlist == 0 {
+                return paths;
+            }
+
+            // 2. Fallback: Shell IDList Array (virtual Desktop / Start Menu shell items)
+            let f_idlist = self.shell_idlist_format();
+            if let Ok(mut medium) = unsafe { data_obj.GetData(&f_idlist) } {
+                unsafe {
+                    let ptr_base = GlobalLock(medium.u.hGlobal) as *const u8;
+                    if !ptr_base.is_null() {
+                        let cida_ptr = ptr_base as *const CIDA;
+                        let count = std::ptr::addr_of!((*cida_ptr).cidl).read_unaligned() as usize;
+                        let offsets_ptr = std::ptr::addr_of!((*cida_ptr).aoffset) as *const u32;
+                        let parent_offset = offsets_ptr.read_unaligned() as usize;
+                        let parent_pidl = ptr_base.add(parent_offset) as *const ITEMIDLIST;
+
+                        for i in 1..=count {
+                            let child_offset = offsets_ptr.add(i).read_unaligned() as usize;
+                            let child_pidl = ptr_base.add(child_offset) as *const ITEMIDLIST;
+                            let full_pidl = ILCombine(Some(parent_pidl), Some(child_pidl));
+                            if !full_pidl.is_null() {
+                                let mut buf = [0u16; 260];
+                                if SHGetPathFromIDListW(full_pidl, &mut buf).as_bool() {
+                                    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                                    let s = String::from_utf16_lossy(&buf[..nul]);
+                                    if !s.is_empty() {
+                                        paths.push(PathBuf::from(s));
+                                    }
+                                }
+                                ILFree(Some(full_pidl));
+                            }
+                        }
+                        let _ = GlobalUnlock(medium.u.hGlobal);
+                    }
+                    ReleaseStgMedium(&mut medium);
+                }
+            }
+
+            paths
+        }
+    }
+
+    impl IDropTarget_Impl for NativeDropTarget_Impl {
+        fn DragEnter(
+            &self,
+            pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            let valid = pdataobj.map(|d| self.accepts_data(d)).unwrap_or(false);
+            self.can_accept.store(valid, Ordering::Release);
+            DRAG_HOVERING.store(valid, Ordering::Release);
+            if !pdweffect.is_null() {
+                unsafe {
+                    *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                }
+            }
+            self.egui_ctx.request_repaint();
+            Ok(())
+        }
+
+        fn DragOver(
+            &self,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            let valid = self.can_accept.load(Ordering::Acquire);
+            if !pdweffect.is_null() {
+                unsafe {
+                    *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                }
+            }
+            Ok(())
+        }
+
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            self.can_accept.store(false, Ordering::Release);
+            DRAG_HOVERING.store(false, Ordering::Release);
+            self.egui_ctx.request_repaint();
+            Ok(())
+        }
+
+        fn Drop(
+            &self,
+            pdataobj: Option<&IDataObject>,
+            _grfkeystate: MODIFIERKEYS_FLAGS,
+            _pt: &POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            self.can_accept.store(false, Ordering::Release);
+            DRAG_HOVERING.store(false, Ordering::Release);
+
+            let mut dropped_any = false;
+            if let Some(data_obj) = pdataobj {
+                let paths = self.extract_paths(data_obj);
+                if !paths.is_empty() {
+                    dropped_any = true;
+                    let queue = DROPPED_PATHS_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+                    if let Ok(mut guard) = queue.lock() {
+                        guard.extend(paths);
+                    }
+                }
+            }
+
+            if !pdweffect.is_null() {
+                unsafe {
+                    *pdweffect = if dropped_any {
+                        DROPEFFECT_COPY
+                    } else {
+                        DROPEFFECT_NONE
+                    };
+                }
+            }
+            self.egui_ctx.request_repaint();
+            Ok(())
+        }
+    }
+
+    /// Install our COM-compliant `IDropTarget` on the main eframe Win32 HWND.
+    pub fn install_native_drop_target(hwnd_raw: isize, egui_ctx: egui::Context) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        unsafe {
+            let _ = OleInitialize(None);
+
+            // Allow drag-and-drop messages across UIPI if needed
+            const WM_COPYGLOBALDATA: u32 = 0x0049;
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
+
+            // Revoke any existing winit handler first so RegisterDragDrop always succeeds
+            let _ = RevokeDragDrop(hwnd);
+
+            let fmt_name = to_wide_null(OsStr::new("Shell IDList Array"));
+            let cf_shell_idlist = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr())) as u16;
+
+            let target: IDropTarget = NativeDropTarget {
+                egui_ctx,
+                cf_shell_idlist,
+                can_accept: AtomicBool::new(false),
+            }
+            .into();
+
+            let _ = RegisterDragDrop(hwnd, &target);
+            // RegisterDragDrop calls AddRef on `target`, so dropping our local reference is clean.
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1336,6 +1588,9 @@ mod win_impl {
 
     #[allow(dead_code)]
     pub fn show_windows_context_menu(_path: &str) {}
+
+    #[allow(dead_code)]
+    pub fn install_native_drop_target(_hwnd_raw: isize, _egui_ctx: egui::Context) {}
 }
 
 pub use win_impl::*;

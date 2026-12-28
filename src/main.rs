@@ -43,6 +43,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
+        .with_drag_and_drop(false)
         .with_window_level(level)
         .with_icon(icons::generate_window_icon());
 
@@ -56,6 +57,15 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(wh) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(h) = wh.as_raw() {
+                        win_shell::install_native_drop_target(h.hwnd.get(), cc.egui_ctx.clone());
+                    }
+                }
+            }
             Ok(Box::new(RibbonApp::new(cfg)))
         }),
     )

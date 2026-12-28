@@ -1730,11 +1730,13 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "serde",
  "serde_json",
  "windows",
+ "windows-core",
  "winresource",
 ]
 
