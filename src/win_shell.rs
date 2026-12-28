@@ -76,8 +76,9 @@ mod win_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::System::Ole::{
-        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
-        OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+        IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium,
+        RevokeDragDrop,
     };
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::System::Threading::{
@@ -85,13 +86,15 @@ mod win_impl {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
     use windows::Win32::UI::Shell::{
         CIDA, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-        DragQueryFileW, HDROP, IContextMenu, IContextMenu2, IContextMenu3, ILCombine, ILFree,
-        IShellFolder, IShellItemImageFactory, IShellLinkW, SEE_MASK_NOCLOSEPROCESS,
-        SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-        SHGetPathFromIDListW, SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-        SIIGBF_RESIZETOFIT, ShellExecuteExW, ShellLink,
+        DROPFILES, DragQueryFileW, HDROP, IContextMenu, IContextMenu2, IContextMenu3, ILCombine,
+        ILFree, IShellFolder, IShellItem2, IShellItemImageFactory, IShellLinkW,
+        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName,
+        SHELLEXECUTEINFOW, SHGetPathFromIDListW, SHParseDisplayName, SIGDN_FILESYSPATH,
+        SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+        ShellExecuteExW, ShellLink,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -176,9 +179,112 @@ mod win_impl {
         }
     }
 
-    /// Recursively resolve `.lnk` shortcut chains and filesystem symlinks down to the final target executable/file.
+    const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows_core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+        pid: 2,
+    };
+
+    fn is_shell_uri(path: &str) -> bool {
+        path.len() >= 6 && path[..6].eq_ignore_ascii_case("shell:")
+    }
+
+    fn looks_like_aumid(raw: &str) -> bool {
+        !raw.is_empty()
+            && !raw.contains('\\')
+            && !raw.contains('/')
+            && !raw.contains(':')
+            && !Path::new(raw).exists()
+    }
+
+    /// Resolve a Windows Start Menu / Store `shell:AppsFolder\<AUMID>` item into its real
+    /// display name and (when it's a Win32 desktop app like PowerShell 7) its target `.exe`.
+    fn resolve_apps_folder_item(shell_uri: &str) -> Option<(String, String)> {
+        unsafe {
+            let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = com_init.is_ok();
+
+            let result = (|| -> Option<(String, String)> {
+                let huri = HSTRING::from(shell_uri);
+                let item: IShellItem2 = SHCreateItemFromParsingName(&huri, None).ok()?;
+
+                let display_name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .and_then(|pwstr| {
+                        let s = pwstr.to_string().ok();
+                        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+                        s
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| shell_uri.to_string());
+
+                // Try resolving to an actual executable path (works for Win32 Start Menu apps!)
+                let target_from_prop = item
+                    .GetString(&PKEY_LINK_TARGET_PARSING_PATH)
+                    .ok()
+                    .and_then(|pwstr| {
+                        let s = pwstr.to_string().ok();
+                        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+                        s
+                    })
+                    .map(|s| expand_env_vars(s.trim()))
+                    .filter(|s| !s.is_empty() && Path::new(s).exists());
+
+                let target_from_fs = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .ok()
+                    .and_then(|pwstr| {
+                        let s = pwstr.to_string().ok();
+                        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+                        s
+                    })
+                    .filter(|s| !s.is_empty() && Path::new(s).exists());
+
+                let best_path = target_from_prop
+                    .or(target_from_fs)
+                    .unwrap_or_else(|| shell_uri.to_string());
+
+                Some((display_name, best_path))
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    /// Recursively resolve `.lnk` shortcut chains, filesystem symlinks, and Windows Start Menu
+    /// `shell:AppsFolder` AUMIDs down to the final launchable target & real display name.
     pub fn resolve_shortcut_target(raw_path: &str) -> ResolvedApp {
         let initial = raw_path.trim().trim_matches('"').to_string();
+
+        // Handle Windows Start Menu / UWP / Store AppUserModelID drops (e.g. PowerShell 7, Terminal, Calculator)
+        if is_shell_uri(&initial) || looks_like_aumid(&initial) {
+            let shell_uri = if is_shell_uri(&initial) {
+                initial.clone()
+            } else {
+                format!("shell:AppsFolder\\{initial}")
+            };
+            if let Some((display_name, resolved_path)) = resolve_apps_folder_item(&shell_uri) {
+                if !is_shell_uri(&resolved_path) {
+                    let mut final_app = resolve_shortcut_target(&resolved_path);
+                    final_app.name = display_name;
+                    return final_app;
+                }
+                return ResolvedApp {
+                    name: display_name,
+                    path: resolved_path,
+                    custom_icon_path: None,
+                };
+            }
+            return ResolvedApp {
+                name: initial.clone(),
+                path: shell_uri,
+                custom_icon_path: None,
+            };
+        }
+
         let display_name = Path::new(&initial)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -352,8 +458,14 @@ mod win_impl {
         }
 
         let wide_path = to_wide_null(OsStr::new(clean_path));
+        let shell_mode = is_shell_uri(clean_path);
+        let wide_explorer = if shell_mode {
+            Some(to_wide_null(OsStr::new("explorer.exe")))
+        } else {
+            None
+        };
 
-        // For direct executables/scripts (not .lnk, which carries its own WorkingDirectory),
+        // For direct executables/scripts (not .lnk or shell: URIs),
         // set lpDirectory to the executable's own folder just like Windows Explorer does.
         let p = Path::new(clean_path);
         let is_lnk = p
@@ -361,7 +473,7 @@ mod win_impl {
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("lnk"))
             .unwrap_or(false);
-        let wide_dir = if !is_lnk {
+        let wide_dir = if !is_lnk && !shell_mode {
             p.parent()
                 .filter(|dir| dir.is_dir())
                 .map(|dir| to_wide_null(dir.as_os_str()))
@@ -373,6 +485,12 @@ mod win_impl {
             .map(|v| PCWSTR(v.as_ptr()))
             .unwrap_or(PCWSTR::null());
 
+        let (lp_file, lp_params) = if let Some(ref exp) = wide_explorer {
+            (PCWSTR(exp.as_ptr()), PCWSTR(wide_path.as_ptr()))
+        } else {
+            (PCWSTR(wide_path.as_ptr()), PCWSTR::null())
+        };
+
         let initial_fg = unsafe { GetForegroundWindow().0 as isize };
         let own_pid = unsafe { GetCurrentProcessId() };
 
@@ -381,8 +499,8 @@ mod win_impl {
             fMask: SEE_MASK_NOCLOSEPROCESS,
             hwnd: HWND(ptr::null_mut()),
             lpVerb: PCWSTR::null(),
-            lpFile: PCWSTR(wide_path.as_ptr()),
-            lpParameters: PCWSTR::null(),
+            lpFile: lp_file,
+            lpParameters: lp_params,
             lpDirectory: lp_dir,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
@@ -494,10 +612,10 @@ mod win_impl {
         get_monitor_work_area_at(0, 0)
     }
 
-    /// Extract a high-resolution RGBA icon from any Windows file, `.lnk`, `.exe`, `.ico`, or folder
-    /// using `IShellItemImageFactory`.
+    /// Extract a high-resolution RGBA icon from any Windows file, `.lnk`, `.exe`, `.ico`, folder,
+    /// or `shell:AppsFolder\<AUMID>` item using `IShellItemImageFactory`.
     pub fn extract_shell_icon(path: &str, desired_size: i32) -> Option<ExtractedIcon> {
-        if !Path::new(path).exists() {
+        if !is_shell_uri(path) && !Path::new(path).exists() {
             return None;
         }
         unsafe {
@@ -738,7 +856,7 @@ mod win_impl {
     }
 
     unsafe fn show_context_menu_on_sta_thread(hwnd: HWND, path: &str, x: i32, y: i32) {
-        if hwnd.0.is_null() || !Path::new(path).exists() {
+        if hwnd.0.is_null() || (!is_shell_uri(path) && !Path::new(path).exists()) {
             return;
         }
 
@@ -847,14 +965,45 @@ mod win_impl {
     // Supports CF_HDROP + Shell IDList Array (Desktop/Explorer/Start shortcuts)
     // ========================================================================
 
+    fn choose_drop_effect(allowed: DROPEFFECT, valid: bool) -> DROPEFFECT {
+        if !valid {
+            return DROPEFFECT_NONE;
+        }
+        if (allowed.0 & DROPEFFECT_COPY.0) != 0 {
+            DROPEFFECT_COPY
+        } else if (allowed.0 & DROPEFFECT_LINK.0) != 0 {
+            DROPEFFECT_LINK
+        } else if (allowed.0 & DROPEFFECT_MOVE.0) != 0 {
+            DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_COPY
+        }
+    }
+
     #[implement(IDropTarget)]
     struct NativeDropTarget {
+        hwnd: isize,
         egui_ctx: egui::Context,
         cf_shell_idlist: u16,
         can_accept: AtomicBool,
     }
 
     impl NativeDropTarget {
+        fn wake_ui(&self) {
+            self.egui_ctx.request_repaint();
+            self.egui_ctx.request_repaint_after(Duration::from_millis(60));
+            if self.hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(self.hwnd as *mut std::ffi::c_void),
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+
         fn hdrop_format() -> FORMATETC {
             FORMATETC {
                 cfFormat: CF_HDROP.0,
@@ -889,10 +1038,46 @@ mod win_impl {
             false
         }
 
+        unsafe fn parse_dropfiles_hglobal(hglobal: windows::Win32::Foundation::HGLOBAL) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            let base = unsafe { GlobalLock(hglobal) } as *const u8;
+            if base.is_null() {
+                return out;
+            }
+            let df = unsafe { (base as *const DROPFILES).read_unaligned() };
+            let offset = df.pFiles as usize;
+            if df.fWide.as_bool() {
+                let mut p = unsafe { base.add(offset) as *const u16 };
+                loop {
+                    let mut len = 0usize;
+                    while unsafe { p.add(len).read_unaligned() } != 0 {
+                        len += 1;
+                        if len > 4096 {
+                            break;
+                        }
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    let mut chars = Vec::with_capacity(len);
+                    for i in 0..len {
+                        chars.push(unsafe { p.add(i).read_unaligned() });
+                    }
+                    let s = String::from_utf16_lossy(&chars);
+                    if !s.is_empty() {
+                        out.push(PathBuf::from(s));
+                    }
+                    p = unsafe { p.add(len + 1) };
+                }
+            }
+            let _ = unsafe { GlobalUnlock(hglobal) };
+            out
+        }
+
         fn extract_paths(&self, data_obj: &IDataObject) -> Vec<PathBuf> {
             let mut paths = Vec::new();
 
-            // 1. Primary: CF_HDROP (Explorer files, Desktop icons, .lnk shortcuts, folders)
+            // 1. Primary: CF_HDROP (Explorer files, Desktop icons, .lnk shortcuts, Start Menu AUMIDs)
             let f_hdrop = Self::hdrop_format();
             if let Ok(mut medium) = unsafe { data_obj.GetData(&f_hdrop) } {
                 unsafe {
@@ -910,6 +1095,9 @@ mod win_impl {
                                 }
                             }
                         }
+                    }
+                    if paths.is_empty() {
+                        paths = Self::parse_dropfiles_hglobal(medium.u.hGlobal);
                     }
                     ReleaseStgMedium(&mut medium);
                 }
@@ -968,12 +1156,18 @@ mod win_impl {
             let valid = pdataobj.map(|d| self.accepts_data(d)).unwrap_or(false);
             self.can_accept.store(valid, Ordering::Release);
             DRAG_HOVERING.store(valid, Ordering::Release);
+            let allowed = if !pdweffect.is_null() {
+                unsafe { *pdweffect }
+            } else {
+                DROPEFFECT_COPY
+            };
+            let chosen = choose_drop_effect(allowed, valid);
             if !pdweffect.is_null() {
                 unsafe {
-                    *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                    *pdweffect = chosen;
                 }
             }
-            self.egui_ctx.request_repaint();
+            self.wake_ui();
             Ok(())
         }
 
@@ -986,7 +1180,7 @@ mod win_impl {
             let valid = self.can_accept.load(Ordering::Acquire);
             if !pdweffect.is_null() {
                 unsafe {
-                    *pdweffect = if valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+                    *pdweffect = choose_drop_effect(*pdweffect, valid);
                 }
             }
             Ok(())
@@ -995,7 +1189,7 @@ mod win_impl {
         fn DragLeave(&self) -> windows::core::Result<()> {
             self.can_accept.store(false, Ordering::Release);
             DRAG_HOVERING.store(false, Ordering::Release);
-            self.egui_ctx.request_repaint();
+            self.wake_ui();
             Ok(())
         }
 
@@ -1009,6 +1203,12 @@ mod win_impl {
             self.can_accept.store(false, Ordering::Release);
             DRAG_HOVERING.store(false, Ordering::Release);
 
+            let allowed = if !pdweffect.is_null() {
+                unsafe { *pdweffect }
+            } else {
+                DROPEFFECT_COPY
+            };
+
             let mut dropped_any = false;
             if let Some(data_obj) = pdataobj {
                 let paths = self.extract_paths(data_obj);
@@ -1021,16 +1221,13 @@ mod win_impl {
                 }
             }
 
+            let chosen = choose_drop_effect(allowed, dropped_any);
             if !pdweffect.is_null() {
                 unsafe {
-                    *pdweffect = if dropped_any {
-                        DROPEFFECT_COPY
-                    } else {
-                        DROPEFFECT_NONE
-                    };
+                    *pdweffect = chosen;
                 }
             }
-            self.egui_ctx.request_repaint();
+            self.wake_ui();
             Ok(())
         }
     }
@@ -1057,6 +1254,7 @@ mod win_impl {
             let cf_shell_idlist = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr())) as u16;
 
             let target: IDropTarget = NativeDropTarget {
+                hwnd: hwnd_raw,
                 egui_ctx,
                 cf_shell_idlist,
                 can_accept: AtomicBool::new(false),
@@ -1064,7 +1262,65 @@ mod win_impl {
             .into();
 
             let _ = RegisterDragDrop(hwnd, &target);
-            // RegisterDragDrop calls AddRef on `target`, so dropping our local reference is clean.
+        }
+    }
+
+    #[cfg(test)]
+    mod drop_tests {
+        use super::*;
+        use windows::Win32::System::Com::IDataObject;
+
+        #[test]
+        fn real_shell_idataobject_extracts_path() {
+            unsafe {
+                let _ = OleInitialize(None);
+                // Pick any existing file on Desktop or Cargo.toml
+                let test_file = if Path::new(r"C:\Users\leon\Desktop\myNewspaper.lnk").exists() {
+                    r"C:\Users\leon\Desktop\myNewspaper.lnk"
+                } else {
+                    r"d:\GitHub\myRibbon\Cargo.toml"
+                };
+
+                let wide = to_wide_null(OsStr::new(test_file));
+                let mut pidl_full: *mut ITEMIDLIST = ptr::null_mut();
+                SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl_full, 0, None)
+                    .expect("SHParseDisplayName");
+                let mut pidl_child: *mut ITEMIDLIST = ptr::null_mut();
+                let folder: IShellFolder =
+                    SHBindToParent(pidl_full, Some(&mut pidl_child)).expect("SHBindToParent");
+                let arr = [pidl_child as *const ITEMIDLIST];
+                let data_obj: IDataObject = folder
+                    .GetUIObjectOf(HWND(ptr::null_mut()), &arr, None)
+                    .expect("GetUIObjectOf IDataObject");
+
+                let fmt_name = to_wide_null(OsStr::new("Shell IDList Array"));
+                let cf_shell_idlist = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr())) as u16;
+                let target = NativeDropTarget {
+                    hwnd: 0,
+                    egui_ctx: egui::Context::default(),
+                    cf_shell_idlist,
+                    can_accept: AtomicBool::new(false),
+                };
+
+                let accepted = target.accepts_data(&data_obj);
+                println!("accepted = {accepted}");
+                let paths = target.extract_paths(&data_obj);
+                println!("extracted paths = {paths:?}");
+
+                CoTaskMemFree(Some(pidl_full as *const std::ffi::c_void));
+                assert!(accepted, "IDataObject should be accepted");
+                assert!(!paths.is_empty(), "extract_paths returned empty!");
+            }
+        }
+
+        #[test]
+        fn resolves_start_menu_aumid_and_extracts_icon() {
+            let aumid = "Microsoft.AutoGenerated.{A49227EA-5AF0-D494-A3F1-0918A278ED71}";
+            let resolved = resolve_shortcut_target(aumid);
+            if resolved.name != aumid {
+                let icon = extract_shell_icon(&resolved.path, 128);
+                assert!(icon.is_some(), "Should extract icon for {}", resolved.path);
+            }
         }
     }
 }

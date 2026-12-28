@@ -772,6 +772,7 @@ impl RibbonApp {
                             },
                         );
 
+                        let is_settings_btn = matches!(action, FanAction::Settings);
                         let is_pinned_btn =
                             matches!(action, FanAction::Pin) && self.config.always_on_top;
                         let is_close_btn = matches!(action, FanAction::Close);
@@ -781,6 +782,8 @@ impl RibbonApp {
                             Color32::from_rgba_unmultiplied(239, 68, 68, (245.0 * alpha_scale) as u8)
                         } else if is_min_btn && resp.hovered() {
                             Color32::from_rgba_unmultiplied(245, 158, 11, (245.0 * alpha_scale) as u8)
+                        } else if is_settings_btn && resp.hovered() {
+                            Color32::from_rgba_unmultiplied(16, 185, 129, (240.0 * alpha_scale) as u8)
                         } else if is_pinned_btn {
                             let a = if resp.hovered() { 255.0 } else { 225.0 };
                             Color32::from_rgba_unmultiplied(
@@ -1342,7 +1345,9 @@ impl RibbonApp {
 
                                     ui.vertical(|ui| {
                                         ui.strong(&app.name);
-                                        let exists = Path::new(&app.path).exists();
+                                        let exists = app.path.len() >= 6
+                                        && app.path[..6].eq_ignore_ascii_case("shell:")
+                                        || Path::new(&app.path).exists();
                                         let path_text = egui::RichText::new(&app.path).small();
                                         if exists {
                                             ui.label(path_text.weak());
