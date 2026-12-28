@@ -1,6 +1,16 @@
-# myRibbon
+<p align="center">
+  <img src="assets/myRibbon.png" width="88" alt="myRibbon icon" />
+</p>
 
-A lightweight, macOS/iMac-style customizable application launcher dock for **Windows** and **Linux**, built in **Rust** (`eframe` / `egui`).
+<h1 align="center">myRibbon</h1>
+
+<p align="center">
+  A lightweight, macOS/iMac-style customizable application launcher dock for <strong>Windows</strong> and <strong>Linux</strong>, built in <strong>Rust</strong> (<code>eframe</code> / <code>egui</code>).
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="myRibbon Screenshot" width="760" />
+</p>
 
 ## Features
 - **macOS-style semi-transparent dock** with rounded corners, hover magnification wave, and smooth parabolic launch bounce until the target app opens.

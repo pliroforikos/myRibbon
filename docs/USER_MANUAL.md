@@ -6,6 +6,10 @@
 
 Το **myRibbon** είναι ένας γρήγορος, ελαφρύς και πλήρως παραμετροποιήσιμος εκκινητής εφαρμογών (Dock) στα πρότυπα του **iMac / macOS**, γραμμένος σε **Rust** για **Windows** και **Linux**.
 
+<p align="center">
+  <img src="../assets/screenshot.png" alt="myRibbon Screenshot" width="720" />
+</p>
+
 ---
 
 ## 1. Εγκατάσταση
