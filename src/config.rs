@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DockEdge {
@@ -118,6 +120,9 @@ pub struct AppEntry {
     pub path: String,
     #[serde(default)]
     pub custom_icon_path: Option<String>,
+    /// When true, renders a subtle macOS-style vertical (or horizontal) group divider line.
+    #[serde(default)]
+    pub is_separator: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,82 +216,40 @@ impl AppConfig {
             name,
             path,
             custom_icon_path,
+            is_separator: false,
+        });
+        id
+    }
+
+    pub fn add_separator(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.apps.push(AppEntry {
+            id,
+            name: "Διαχωριστικό".to_string(),
+            path: String::new(),
+            custom_icon_path: None,
+            is_separator: true,
         });
         id
     }
 }
 
-/// Pre-populate with the 7 desktop applications shown in the user's screenshot on Windows.
+/// On Windows, start by auto-discovering pinned applications from the Windows Taskbar.
 #[cfg(windows)]
 fn default_initial_apps() -> Vec<AppEntry> {
-    let candidates: [(&str, &[&str]); 7] = [
-        (
-            "myWhiteboard",
-            &[
-                r"C:\Users\Public\Desktop\myWhiteboard.lnk",
-                r"C:\Program Files\myWhiteboard\myWhiteboard.exe",
-            ],
-        ),
-        (
-            "myNewspaper",
-            &[
-                r"C:\Users\leon\Desktop\myNewspaper.lnk",
-                r"D:\GitHub\myNewspaper\release\myNewspaper.exe",
-            ],
-        ),
-        (
-            "Labaki",
-            &[r"C:\Users\Public\Desktop\Labaki.lnk"],
-        ),
-        (
-            "Guitar Whisperer",
-            &[
-                r"C:\Users\leon\Desktop\Guitar Whisperer.lnk",
-                r"C:\Users\leon\Documents\GitHubBackup\myGuitar\dist\GuitarWhisperer\GuitarWhisperer.exe",
-            ],
-        ),
-        (
-            "EduHTML Studio",
-            &[
-                r"C:\Users\leon\Desktop\EduHTML Studio.lnk",
-                r"C:\Users\leon\AppData\Local\Programs\EduHTML Studio\EduHTML Studio.exe",
-            ],
-        ),
-        (
-            "myBibliography",
-            &[
-                r"C:\Users\leon\Desktop\myBibliography.lnk",
-                r"C:\Users\leon\AppData\Local\myBibliography\mybibliography.exe",
-            ],
-        ),
-        (
-            "e·Ωρολόγιο",
-            &[
-                r"C:\Users\leon\Desktop\e·Ωρολόγιο.lnk",
-                r"C:\Users\leon\AppData\Local\Programs\eOrologio\eOrologio.exe",
-            ],
-        ),
-    ];
-
-    let mut entries = Vec::new();
-    let mut id = 1u64;
-
-    for (name, paths) in candidates {
-        let chosen = paths
-            .iter()
-            .copied()
-            .find(|p| Path::new(p).exists())
-            .unwrap_or(paths[0]);
-        entries.push(AppEntry {
-            id,
-            name: name.to_string(),
-            path: chosen.to_string(),
-            custom_icon_path: None,
-        });
-        id += 1;
-    }
-
-    entries
+    let discovered = crate::win_shell::discover_taskbar_pinned_apps();
+    discovered
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| AppEntry {
+            id: (i + 1) as u64,
+            name: item.name,
+            path: item.path,
+            custom_icon_path: item.custom_icon_path,
+            is_separator: false,
+        })
+        .collect()
 }
 
 /// Auto-discover common installed Linux desktop applications on first launch.
@@ -361,6 +324,7 @@ fn default_initial_apps() -> Vec<AppEntry> {
                 name: name.to_string(),
                 path: chosen.to_string(),
                 custom_icon_path: None,
+                is_separator: false,
             });
             id += 1;
         }
@@ -399,11 +363,49 @@ mod tests {
 
     #[test]
     fn config_roundtrip_serialization() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.add_separator();
         let json = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed.edge, cfg.edge);
         assert_eq!(parsed.theme_mode, cfg.theme_mode);
+        assert!(parsed.apps.iter().any(|a| a.is_separator));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_chained_lnk_shortcuts_recursively() {
+        // Create temp target file -> lnk1 -> lnk2 and verify lnk2 resolves all the way to target
+        let tmp = std::env::temp_dir().join("myribbon_lnk_chain_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let target_exe = tmp.join("dummy_target.exe");
+        let _ = std::fs::write(&target_exe, b"MZ");
+        let lnk1 = tmp.join("hop1.lnk");
+        let lnk2 = tmp.join("hop2.lnk");
+
+        let ps = format!(
+            "$w = New-Object -ComObject WScript.Shell; \
+             $s1 = $w.CreateShortcut('{}'); $s1.TargetPath = '{}'; $s1.Save(); \
+             $s2 = $w.CreateShortcut('{}'); $s2.TargetPath = '{}'; $s2.Save();",
+            lnk1.display(),
+            target_exe.display(),
+            lnk2.display(),
+            lnk1.display()
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .status()
+            .expect("run powershell");
+        assert!(status.success());
+
+        let resolved = win_shell::resolve_shortcut_target(&lnk2.to_string_lossy());
+        assert_eq!(resolved.name, "hop2");
+        assert_eq!(
+            resolved.path.to_lowercase(),
+            target_exe.to_string_lossy().to_lowercase()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

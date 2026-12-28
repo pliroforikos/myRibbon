@@ -182,6 +182,31 @@ pub fn paint_drag_grip(painter: &Painter, rect: Rect, horizontal_dock: bool, col
     }
 }
 
+/// Rotating crisp 8-tooth vector Gear icon for the collapsible fan menu
+pub fn paint_gear_icon(painter: &Painter, rect: Rect, angle_rad: f32, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.34;
+    let ring_r = s * 0.62;
+    let tooth_in = s * 0.72;
+    let tooth_out = s * 1.04;
+
+    // Outer ring
+    painter.circle_stroke(c, ring_r, Stroke::new(2.0_f32, color));
+
+    // 8 radial teeth rotated by angle_rad
+    for i in 0..8 {
+        let a = angle_rad + (i as f32) * std::f32::consts::FRAC_PI_4;
+        let dir = egui::Vec2::new(a.cos(), a.sin());
+        painter.line_segment(
+            [c + dir * tooth_in, c + dir * tooth_out],
+            Stroke::new(2.4_f32, color),
+        );
+    }
+
+    // Center hub dot
+    painter.circle_filled(c, s * 0.22, color);
+}
+
 /// Sliders / Settings & Theme customization glyph
 pub fn paint_settings_icon(painter: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();

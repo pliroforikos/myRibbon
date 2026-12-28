@@ -10,7 +10,14 @@ A lightweight, macOS/iMac-style customizable application launcher dock for **Win
   - **Linux**: Desktop action menu (Open, Open folder, Copy path, Edit).
 - **Built-in Icon & App Manager**: Add/edit/reorder/remove applications (`.exe`, `.lnk`, `.desktop`, `.AppImage`, scripts, etc.), auto-extract native icons (including PNG & SVG Freedesktop icon themes on Linux), pick custom icons, or drag-and-drop directly onto the dock.
 - **Customizable Themes & Sizes**: Dark and Light modes, custom RGBA colors, background opacity slider, and resizable icons (`28 px` – `96 px`, or `Ctrl` + scroll wheel).
-- **Quick Window Controls**: Settings & Icons, Pin Always-on-Top, Minimize, and Close.
+- **Quick Window Controls (Gear Fan Menu)**: A sleek collapsible gear button at the far right expands Settings, Pin Always-on-Top, Minimize, and Close in a smooth radial fan arc.
+- **App Grouping**: Organize icons into clean groups separated by subtle macOS-style vertical (or horizontal) hairline dividers.
+- **Smart Drag & Drop**: Dropping shortcuts (even chained `.lnk` → `.lnk` → `.exe`) automatically resolves and links the final target executable.
+- **Auto-Discovery**: Starts by automatically detecting pinned Windows Taskbar shortcuts (or common desktop apps on Linux).
+
+## User Manual / Εγχειρίδιο Χρήσης
+- **Markdown**: [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+- **PDF**: [docs/myRibbon_User_Manual.pdf](docs/myRibbon_User_Manual.pdf)
 
 ## Installation
 

@@ -29,6 +29,13 @@ pub struct ExtractedIcon {
     pub is_premultiplied: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedApp {
+    pub name: String,
+    pub path: String,
+    pub custom_icon_path: Option<String>,
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -44,8 +51,10 @@ mod win_impl {
         MONITORINFO, MonitorFromPoint, GetMonitorInfoW,
     };
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
     };
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Ole::OleInitialize;
     use windows::Win32::System::Threading::{
@@ -55,10 +64,10 @@ mod win_impl {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, IContextMenu,
-        IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, SEE_MASK_NOCLOSEPROCESS,
-        SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-        SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
-        ShellExecuteExW,
+        IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, IShellLinkW,
+        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_UNICODE, SHBindToParent, SHCreateItemFromParsingName,
+        SHELLEXECUTEINFOW, SHParseDisplayName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+        SIIGBF_RESIZETOFIT, ShellExecuteExW, ShellLink,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
@@ -92,6 +101,174 @@ mod win_impl {
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn expand_env_vars(raw: &str) -> String {
+        if !raw.contains('%') {
+            return raw.to_string();
+        }
+        let wide = to_wide_null(OsStr::new(raw));
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+        if len > 1 && (len as usize) <= buf.len() {
+            String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        } else {
+            raw.to_string()
+        }
+    }
+
+    /// Resolve a single `.lnk` shortcut using Win32 `IShellLinkW` + `IPersistFile`.
+    fn read_lnk_target(lnk_path: &str) -> Option<String> {
+        unsafe {
+            let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = com_init.is_ok();
+
+            let result = (|| -> Option<String> {
+                let shell_link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+                let persist: IPersistFile = shell_link.cast().ok()?;
+                let wide_lnk = to_wide_null(OsStr::new(lnk_path));
+                persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+
+                let mut path_buf = [0u16; 1024];
+                if shell_link.GetPath(&mut path_buf, ptr::null_mut(), 0).is_err() {
+                    return None;
+                }
+                let nul_pos = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                let target = String::from_utf16_lossy(&path_buf[..nul_pos]).trim().to_string();
+                if target.is_empty() {
+                    return None;
+                }
+                let expanded = expand_env_vars(&target);
+                Some(expanded)
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    /// Recursively resolve `.lnk` shortcut chains and filesystem symlinks down to the final target executable/file.
+    pub fn resolve_shortcut_target(raw_path: &str) -> ResolvedApp {
+        let initial = raw_path.trim().trim_matches('"').to_string();
+        let display_name = Path::new(&initial)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Εφαρμογή".to_string());
+
+        let mut current = initial.clone();
+        let mut visited = std::collections::HashSet::new();
+
+        for _ in 0..12 {
+            let key = current.to_lowercase();
+            if !visited.insert(key) {
+                break;
+            }
+
+            // Follow filesystem symlinks first
+            if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon) = std::fs::canonicalize(&current) {
+                        let s = canon.to_string_lossy().to_string();
+                        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+                        if Path::new(&stripped).exists() {
+                            current = stripped;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let is_lnk = Path::new(&current)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false);
+
+            if !is_lnk {
+                break;
+            }
+
+            match read_lnk_target(&current) {
+                Some(next) => {
+                    let next_path = Path::new(&next);
+                    // Ignore broken targets or MSI advertised icon stubs (.ico/.dll)
+                    let is_icon_stub = next_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("ico") || e.eq_ignore_ascii_case("dll"))
+                        .unwrap_or(false);
+                    if next_path.exists() && !is_icon_stub {
+                        current = next;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        ResolvedApp {
+            name: display_name,
+            path: current,
+            custom_icon_path: None,
+        }
+    }
+
+    /// Discover all applications currently pinned to the Windows Taskbar.
+    pub fn discover_taskbar_pinned_apps() -> Vec<ResolvedApp> {
+        let mut out = Vec::new();
+        let Some(roaming) = dirs::config_dir() else {
+            return out;
+        };
+        let taskbar_dir = roaming
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+
+        if !taskbar_dir.is_dir() {
+            return out;
+        }
+
+        let mut lnk_files = Vec::new();
+        collect_lnk_files(&taskbar_dir, 2, &mut lnk_files);
+        lnk_files.sort();
+
+        let mut seen_targets = std::collections::HashSet::new();
+        for lnk in lnk_files {
+            let lnk_str = lnk.to_string_lossy().to_string();
+            let resolved = resolve_shortcut_target(&lnk_str);
+            if seen_targets.insert(resolved.path.to_lowercase()) {
+                out.push(resolved);
+            }
+        }
+
+        out
+    }
+
+    fn collect_lnk_files(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                {
+                    out.push(p);
+                }
+            } else if p.is_dir() && depth > 0 {
+                collect_lnk_files(&p, depth - 1, out);
+            }
+        }
     }
 
     struct FindWindowCtx {
@@ -649,6 +826,7 @@ mod win_impl {
 
     #[derive(Default)]
     struct DesktopEntryInfo {
+        name: Option<String>,
         exec: Option<String>,
         icon: Option<String>,
         work_dir: Option<String>,
@@ -675,6 +853,7 @@ mod win_impl {
                 let key = k.trim();
                 let val = v.trim().to_string();
                 match key {
+                    "Name" if info.name.is_none() => info.name = Some(val),
                     "Exec" if info.exec.is_none() => info.exec = Some(val),
                     "Icon" if info.icon.is_none() => info.icon = Some(val),
                     "Path" if info.work_dir.is_none() => info.work_dir = Some(val),
@@ -683,6 +862,93 @@ mod win_impl {
             }
         }
         Some(info)
+    }
+
+    fn find_in_path(bin: &str) -> Option<PathBuf> {
+        let p = Path::new(bin);
+        if p.is_absolute() && p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Recursively follow symlinks and resolve `.desktop` launchers on Linux to the final target binary when possible.
+    pub fn resolve_shortcut_target(raw_path: &str) -> ResolvedApp {
+        let initial = raw_path.trim().trim_matches('"').to_string();
+        let mut display_name = Path::new(&initial)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Εφαρμογή".to_string());
+
+        let mut current = initial;
+        let mut custom_icon: Option<String> = None;
+        let mut visited = std::collections::HashSet::new();
+
+        for _ in 0..12 {
+            if !visited.insert(current.clone()) {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon) = fs::canonicalize(&current) {
+                        current = canon.to_string_lossy().to_string();
+                        continue;
+                    }
+                }
+            }
+            let p = Path::new(&current);
+            let is_desktop = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("desktop"))
+                .unwrap_or(false);
+            if !is_desktop {
+                break;
+            }
+            if let Some(info) = parse_desktop_file(p) {
+                if let Some(n) = info.name {
+                    if !n.is_empty() {
+                        display_name = n;
+                    }
+                }
+                if let Some(icon_ref) = info.icon {
+                    if let Some(icon_path) = resolve_freedesktop_icon(&icon_ref) {
+                        custom_icon = Some(icon_path.to_string_lossy().to_string());
+                    }
+                }
+                if let Some(exec_line) = info.exec {
+                    let parts = split_exec_args(&exec_line);
+                    // Only unwrap to direct binary if Exec has no extra required flags
+                    if parts.len() == 1 {
+                        if let Some(bin_path) = find_in_path(&parts[0]) {
+                            let resolved_bin = fs::canonicalize(&bin_path).unwrap_or(bin_path);
+                            current = resolved_bin.to_string_lossy().to_string();
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        ResolvedApp {
+            name: display_name,
+            path: current,
+            custom_icon_path: custom_icon,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn discover_taskbar_pinned_apps() -> Vec<ResolvedApp> {
+        Vec::new()
     }
 
     fn split_exec_args(exec_line: &str) -> Vec<String> {

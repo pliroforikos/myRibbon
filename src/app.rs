@@ -42,12 +42,12 @@ struct DockGeometry {
     apps_origin: Pos2,
     divider_a: Pos2,
     divider_b: Pos2,
-    controls_origin: Pos2,
-    control_btn_size: f32,
-    control_gap: f32,
-    controls_two_tier: bool,
+    gear_rect: Rect,
     icon_gap: f32,
+    sep_slot_width: f32,
     mag_extra: f32,
+    fan_radius: f32,
+    fan_btn_size: f32,
 }
 
 pub struct RibbonApp {
@@ -57,6 +57,10 @@ pub struct RibbonApp {
     // Smooth per-app hover scale & macOS launch bounce animation
     icon_scales: HashMap<u64, f32>,
     launch_bounces: HashMap<u64, LaunchBounce>,
+
+    // Collapsible gear fan-out ("βεντάλια") state
+    fan_open: bool,
+    fan_progress: f32,
 
     // Drag-to-edge state
     dragging: bool,
@@ -85,6 +89,8 @@ impl RibbonApp {
             icon_cache: IconCache::default(),
             icon_scales: HashMap::new(),
             launch_bounces: HashMap::new(),
+            fan_open: false,
+            fan_progress: 0.0,
             dragging: false,
             drag_grab_offset: Vec2::ZERO,
             drag_snap_target: None,
@@ -101,7 +107,7 @@ impl RibbonApp {
     }
 
     pub fn initial_window_size(config: &AppConfig) -> Vec2 {
-        compute_dock_geometry(config).window_size
+        compute_dock_geometry(config, false).window_size
     }
 
     fn save_config(&mut self) {
@@ -181,20 +187,21 @@ impl RibbonApp {
         let mut added = 0usize;
         for file in dropped {
             if let Some(path) = file.path {
-                let path_str = path.to_string_lossy().to_string();
-                let name = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Εφαρμογή".to_string());
-                self.config.add_app(name, path_str, None);
+                let raw = path.to_string_lossy().to_string();
+                let resolved = win_shell::resolve_shortcut_target(&raw);
+                self.config
+                    .add_app(resolved.name, resolved.path, resolved.custom_icon_path);
                 added += 1;
             }
         }
         if added > 0 {
             self.save_config();
             self.needs_reposition = true;
-            self.set_toast(format!("Προστέθηκαν {added} εφαρμογές στο Ribbon"));
+            self.set_toast(if added == 1 {
+                "Προστέθηκε η εφαρμογή (τελικός στόχος)".to_string()
+            } else {
+                format!("Προστέθηκαν {added} εφαρμογές στο Ribbon")
+            });
         }
     }
 
@@ -261,7 +268,8 @@ impl RibbonApp {
             }
             self.needs_reposition = true;
             // Recompute geometry immediately for the newly snapped edge
-            let next_geom = compute_dock_geometry(&self.config);
+            let fan_active = self.fan_open || self.fan_progress > 0.005;
+            let next_geom = compute_dock_geometry(&self.config, fan_active);
             self.sync_window_geometry(ctx, &next_geom);
         } else {
             ctx.request_repaint();
@@ -270,7 +278,28 @@ impl RibbonApp {
     }
 
     fn render_dock(&mut self, ctx: &egui::Context) {
-        let geom = compute_dock_geometry(&self.config);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let target_fan = if self.fan_open && !self.dragging {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let mut animating = self.dragging;
+        if (self.fan_progress - target_fan).abs() > 0.004 {
+            let speed = 1.0 - (-16.0 * dt).exp();
+            self.fan_progress += (target_fan - self.fan_progress) * speed;
+            animating = true;
+        } else {
+            self.fan_progress = target_fan;
+        }
+
+        if self.fan_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.fan_open = false;
+            animating = true;
+        }
+
+        let fan_active = self.fan_open || self.fan_progress > 0.005;
+        let geom = compute_dock_geometry(&self.config, fan_active);
         self.sync_window_geometry(ctx, &geom);
         self.handle_dropped_files(ctx);
         self.handle_ctrl_scroll_resize(ctx);
@@ -284,7 +313,6 @@ impl RibbonApp {
         let tooltip_text = rgba_to_color32(palette.tooltip_text);
 
         let mut hovered_tooltip: Option<(String, Pos2)> = None;
-        let mut animating = self.dragging;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
@@ -352,16 +380,20 @@ impl RibbonApp {
                 painter.line_segment([geom.divider_a, geom.divider_b], Stroke::new(1.2_f32, divider_col));
 
                 // ============================================================
-                // Render Application Icons with macOS Hover Magnification
+                // Render Application Icons & Group Separators with macOS Magnification
                 // ============================================================
                 let horizontal = self.config.edge.is_horizontal();
                 let icon_size = self.config.icon_size;
-                let step = icon_size + geom.icon_gap;
                 let max_mag = self.config.magnification;
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
 
-                let app_ids: Vec<u64> = self.config.apps.iter().map(|a| a.id).collect();
+                let app_ids: Vec<u64> = self
+                    .config
+                    .apps
+                    .iter()
+                    .filter(|a| !a.is_separator)
+                    .map(|a| a.id)
+                    .collect();
                 self.icon_cache.retain_ids(&app_ids);
 
                 let mut app_to_launch: Option<(u64, String, String)> = None;
@@ -403,16 +435,55 @@ impl RibbonApp {
                         hovered_tooltip = Some(("Προσθήκη εφαρμογής".to_string(), empty_rect.center()));
                     }
                 } else {
-                    // First pass: compute base rects & smooth scales
                     let apps_snapshot: Vec<AppEntry> = self.config.apps.clone();
-                    let influence_radius = step * 1.85;
+                    let influence_radius = (icon_size + geom.icon_gap) * 1.85;
+                    let mut cursor = 0.0_f32;
 
                     for (idx, app) in apps_snapshot.iter().enumerate() {
+                        if idx > 0 {
+                            cursor += geom.icon_gap;
+                        }
+
+                        if app.is_separator {
+                            // Subtle macOS-style vertical (or horizontal) group divider line
+                            let sep_col = Color32::from_rgba_unmultiplied(
+                                control_icon_col.r(),
+                                control_icon_col.g(),
+                                control_icon_col.b(),
+                                72,
+                            );
+                            let mid = cursor + geom.sep_slot_width * 0.5;
+                            let inset = icon_size * 0.16;
+                            if horizontal {
+                                let x = geom.apps_origin.x + mid;
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(x, geom.apps_origin.y + inset),
+                                        Pos2::new(x, geom.apps_origin.y + icon_size - inset),
+                                    ],
+                                    Stroke::new(1.25_f32, sep_col),
+                                );
+                            } else {
+                                let y = geom.apps_origin.y + mid;
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(geom.apps_origin.x + inset, y),
+                                        Pos2::new(geom.apps_origin.x + icon_size - inset, y),
+                                    ],
+                                    Stroke::new(1.25_f32, sep_col),
+                                );
+                            }
+                            cursor += geom.sep_slot_width;
+                            continue;
+                        }
+
                         let base_min = if horizontal {
-                            Pos2::new(geom.apps_origin.x + idx as f32 * step, geom.apps_origin.y)
+                            Pos2::new(geom.apps_origin.x + cursor, geom.apps_origin.y)
                         } else {
-                            Pos2::new(geom.apps_origin.x, geom.apps_origin.y + idx as f32 * step)
+                            Pos2::new(geom.apps_origin.x, geom.apps_origin.y + cursor)
                         };
+                        cursor += icon_size;
+
                         let base_rect = Rect::from_min_size(base_min, Vec2::splat(icon_size));
                         let base_center = base_rect.center();
 
@@ -461,7 +532,6 @@ impl RibbonApp {
                             let elapsed = bounce.started.elapsed().as_secs_f32();
                             if bounce.done.load(Ordering::Acquire) && bounce.finish_at_secs.is_none()
                             {
-                                // Finish the current bounce cycle smoothly back down to 0
                                 let completed_cycles = (elapsed / CYCLE_SECS).ceil().max(1.0);
                                 bounce.finish_at_secs = Some(completed_cycles * CYCLE_SECS);
                             }
@@ -477,7 +547,6 @@ impl RibbonApp {
                                 is_launching = true;
                                 animating = true;
                                 let phase = (elapsed % CYCLE_SECS) / CYCLE_SECS;
-                                // Parabolic gravity hop (75% air time, 25% crisp landing pause)
                                 let hop = if phase < 0.75 {
                                     let u = phase / 0.75;
                                     4.0 * u * (1.0 - u)
@@ -502,7 +571,6 @@ impl RibbonApp {
                         let draw_rect =
                             Rect::from_center_size(draw_center, Vec2::splat(scaled_size));
 
-                        // Interactive hit region covers base + lifted icon
                         let hit_rect = base_rect.union(draw_rect);
                         let resp = ui.interact(
                             hit_rect,
@@ -517,7 +585,6 @@ impl RibbonApp {
                             }
                         }
 
-                        // Draw the extracted native Windows icon cleanly without borders/boxes
                         let tex = self.icon_cache.get_or_load(ctx, app);
                         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                         let tint = if resp.is_pointer_button_down_on() {
@@ -538,8 +605,9 @@ impl RibbonApp {
                             painter.circle_filled(dot_pos, 2.5, accent);
                         }
 
-                        // Left click -> launch app
+                        // Left click -> launch app (also collapses fan menu if open)
                         if resp.clicked() {
+                            self.fan_open = false;
                             app_to_launch = Some((app.id, app.name.clone(), app.path.clone()));
                         }
 
@@ -547,6 +615,7 @@ impl RibbonApp {
                         // or native-style desktop action menu (Linux)
                         #[cfg(windows)]
                         if resp.secondary_clicked() {
+                            self.fan_open = false;
                             app_for_context_menu = Some(app.path.clone());
                         }
                         #[cfg(not(windows))]
@@ -603,124 +672,209 @@ impl RibbonApp {
                 }
 
                 // ============================================================
-                // Render Utility & Window Control Buttons
-                // (Settings, Pin, Minimize, Close)
+                // Far-Right Collapsible Gear Button + Radial Fan-Out ("Βεντάλια")
+                // Controls hidden inside: Settings, Pin, Minimize, Close
                 // ============================================================
-                #[derive(Clone, Copy)]
-                enum CtrlAction {
-                    Settings,
-                    Pin,
-                    Minimize,
-                    Close,
-                }
+                let gear_rect = geom.gear_rect;
+                let gear_center = gear_rect.center();
 
-                let actions = [
-                    CtrlAction::Settings,
-                    CtrlAction::Pin,
-                    CtrlAction::Minimize,
-                    CtrlAction::Close,
-                ];
-
-                let bsize = geom.control_btn_size;
-                let bgap = geom.control_gap;
-
-                for (i, action) in actions.into_iter().enumerate() {
-                    let (col_i, row_i) = if geom.controls_two_tier {
-                        (i % 2, i / 2)
-                    } else if horizontal {
-                        (i, 0)
-                    } else {
-                        (0, i)
-                    };
-
-                    let bmin = Pos2::new(
-                        geom.controls_origin.x + col_i as f32 * (bsize + bgap),
-                        geom.controls_origin.y + row_i as f32 * (bsize + bgap),
-                    );
-                    let brect = Rect::from_min_size(bmin, Vec2::splat(bsize));
-                    let resp = ui.interact(
-                        brect,
-                        egui::Id::new(("dock_ctrl_btn", i)),
-                        Sense::click(),
-                    );
-
-                    let is_pinned_btn = matches!(action, CtrlAction::Pin) && self.config.always_on_top;
-                    let is_close_btn = matches!(action, CtrlAction::Close);
-                    let is_min_btn = matches!(action, CtrlAction::Minimize);
-
-                    let bg_col = if is_close_btn && resp.hovered() {
-                        Color32::from_rgb(239, 68, 68)
-                    } else if is_min_btn && resp.hovered() {
-                        Color32::from_rgb(245, 158, 11)
-                    } else if is_pinned_btn {
-                        if resp.hovered() {
-                            accent
-                        } else {
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 210)
-                        }
-                    } else if resp.hovered() {
-                        control_hover_col
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-
-                    if bg_col != Color32::TRANSPARENT {
-                        painter.rect_filled(brect, CornerRadius::same(7), bg_col);
+                // 1. Render the 4 fan-out buttons radiating smoothly from the gear
+                if self.fan_progress > 0.01 {
+                    #[derive(Clone, Copy)]
+                    enum FanAction {
+                        Settings,
+                        Pin,
+                        Minimize,
+                        Close,
                     }
 
-                    let icon_col = if (is_close_btn && resp.hovered())
-                        || (is_min_btn && resp.hovered())
-                        || is_pinned_btn
+                    let fan_actions = [
+                        FanAction::Settings,
+                        FanAction::Pin,
+                        FanAction::Minimize,
+                        FanAction::Close,
+                    ];
+
+                    // Arc angles (in degrees) tailored per dock edge so the fan always blooms inward
+                    let angles_deg: [f32; 4] = match self.config.edge {
+                        DockEdge::Bottom => [-164.0, -135.0, -106.0, -76.0],
+                        DockEdge::Top => [164.0, 135.0, 106.0, 76.0],
+                        DockEdge::Left => [-74.0, -45.0, -16.0, 14.0],
+                        DockEdge::Right => [-106.0, -135.0, -164.0, 166.0],
+                    };
+
+                    let p = self.fan_progress;
+                    let ease = 1.0 - (1.0 - p).powi(3);
+                    let btn_d = geom.fan_btn_size * (0.45 + 0.55 * ease);
+                    let btn_r = btn_d * 0.5;
+                    let alpha_scale = p.clamp(0.0, 1.0);
+
+                    // Frosted circular button fill slightly richer than dock pill for crisp legibility
+                    let fan_bg_base = Color32::from_rgba_unmultiplied(
+                        dock_bg.r(),
+                        dock_bg.g(),
+                        dock_bg.b(),
+                        ((dock_bg.a().max(195) as f32) * alpha_scale) as u8,
+                    );
+
+                    for (i, (action, deg)) in
+                        fan_actions.into_iter().zip(angles_deg.into_iter()).enumerate()
                     {
-                        Color32::WHITE
-                    } else {
-                        control_icon_col
-                    };
+                        // Subtle staggered bloom for each petal of the fan
+                        let stagger = ((p * 1.25 - i as f32 * 0.06).clamp(0.0, 1.0)).powf(0.75);
+                        let rad = deg.to_radians();
+                        let offset = Vec2::new(rad.cos(), rad.sin()) * (geom.fan_radius * stagger);
+                        let center = gear_center + offset;
+                        let brect = Rect::from_center_size(center, Vec2::splat(btn_d));
 
-                    match action {
-                        CtrlAction::Settings => icons::paint_settings_icon(painter, brect, icon_col),
-                        CtrlAction::Pin => {
-                            icons::paint_pin_icon(painter, brect, self.config.always_on_top, icon_col)
+                        let resp = ui.interact(
+                            brect,
+                            egui::Id::new(("dock_fan_btn", i)),
+                            if self.fan_open {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+
+                        let is_pinned_btn =
+                            matches!(action, FanAction::Pin) && self.config.always_on_top;
+                        let is_close_btn = matches!(action, FanAction::Close);
+                        let is_min_btn = matches!(action, FanAction::Minimize);
+
+                        let fill_col = if is_close_btn && resp.hovered() {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, (245.0 * alpha_scale) as u8)
+                        } else if is_min_btn && resp.hovered() {
+                            Color32::from_rgba_unmultiplied(245, 158, 11, (245.0 * alpha_scale) as u8)
+                        } else if is_pinned_btn {
+                            let a = if resp.hovered() { 255.0 } else { 225.0 };
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                (a * alpha_scale) as u8,
+                            )
+                        } else if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                (190.0 * alpha_scale) as u8,
+                            )
+                        } else {
+                            fan_bg_base
+                        };
+
+                        // Soft drop shadow behind floating circular fan button
+                        painter.circle_filled(
+                            center + Vec2::new(0.0, 1.5),
+                            btn_r + 1.0,
+                            Color32::from_black_alpha((46.0 * alpha_scale) as u8),
+                        );
+                        painter.circle_filled(center, btn_r, fill_col);
+
+                        let glyph_col = if resp.hovered() || is_pinned_btn {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha_scale) as u8)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                control_icon_col.r(),
+                                control_icon_col.g(),
+                                control_icon_col.b(),
+                                ((control_icon_col.a() as f32) * alpha_scale) as u8,
+                            )
+                        };
+
+                        match action {
+                            FanAction::Settings => {
+                                icons::paint_settings_icon(painter, brect, glyph_col)
+                            }
+                            FanAction::Pin => icons::paint_pin_icon(
+                                painter,
+                                brect,
+                                self.config.always_on_top,
+                                glyph_col,
+                            ),
+                            FanAction::Minimize => {
+                                icons::paint_minimize_icon(painter, brect, glyph_col)
+                            }
+                            FanAction::Close => icons::paint_close_icon(painter, brect, glyph_col),
                         }
-                        CtrlAction::Minimize => icons::paint_minimize_icon(painter, brect, icon_col),
-                        CtrlAction::Close => icons::paint_close_icon(painter, brect, icon_col),
-                    }
 
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        let tip = match action {
-                            CtrlAction::Settings => "Ρυθμίσεις & Εικονίδια",
-                            CtrlAction::Pin => {
-                                if self.config.always_on_top {
-                                    "Ξεκαρφίτσωμα από πάνω"
-                                } else {
-                                    "Καρφίτσωμα πάνω από τις εφαρμογές"
+                        if resp.hovered() && self.fan_open {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            let tip = match action {
+                                FanAction::Settings => "Ρυθμίσεις & Εικονίδια",
+                                FanAction::Pin => {
+                                    if self.config.always_on_top {
+                                        "Ξεκαρφίτσωμα από πάνω"
+                                    } else {
+                                        "Καρφίτσωμα πάνω από τις εφαρμογές"
+                                    }
+                                }
+                                FanAction::Minimize => "Ελαχιστοποίηση",
+                                FanAction::Close => "Κλείσιμο",
+                            };
+                            hovered_tooltip = Some((tip.to_string(), center));
+                        }
+
+                        if resp.clicked() && self.fan_open {
+                            match action {
+                                FanAction::Settings => {
+                                    self.fan_open = false;
+                                    self.manager_open = true;
+                                }
+                                FanAction::Pin => {
+                                    self.config.always_on_top = !self.config.always_on_top;
+                                    self.save_config();
+                                }
+                                FanAction::Minimize => {
+                                    self.fan_open = false;
+                                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                                }
+                                FanAction::Close => {
+                                    self.fan_open = false;
+                                    self.save_config();
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
                                 }
                             }
-                            CtrlAction::Minimize => "Ελαχιστοποίηση",
-                            CtrlAction::Close => "Κλείσιμο",
-                        };
-                        hovered_tooltip = Some((tip.to_string(), brect.center()));
-                    }
-
-                    if resp.clicked() {
-                        match action {
-                            CtrlAction::Settings => {
-                                self.manager_open = true;
-                            }
-                            CtrlAction::Pin => {
-                                self.config.always_on_top = !self.config.always_on_top;
-                                self.save_config();
-                            }
-                            CtrlAction::Minimize => {
-                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                            }
-                            CtrlAction::Close => {
-                                self.save_config();
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
                         }
                     }
+                }
+
+                // 2. Render the main Gear toggle button at the far right / far bottom
+                let gear_resp = ui.interact(
+                    gear_rect,
+                    egui::Id::new("dock_gear_toggle"),
+                    Sense::click(),
+                );
+                let gear_bg = if self.fan_open {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 220)
+                } else if gear_resp.hovered() {
+                    control_hover_col
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if gear_bg != Color32::TRANSPARENT {
+                    painter.circle_filled(gear_center, gear_rect.width() * 0.5, gear_bg);
+                }
+                let gear_col = if self.fan_open {
+                    Color32::WHITE
+                } else {
+                    control_icon_col
+                };
+                let gear_angle = self.fan_progress * (std::f32::consts::PI / 3.0);
+                icons::paint_gear_icon(painter, gear_rect, gear_angle, gear_col);
+
+                if gear_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if !self.fan_open {
+                        hovered_tooltip = Some(("Μενού ελέγχου".to_string(), gear_center));
+                    }
+                }
+                if gear_resp.clicked() {
+                    self.fan_open = !self.fan_open;
+                    self.needs_reposition = true;
+                    animating = true;
                 }
 
                 if !self.dragging {
@@ -735,11 +889,20 @@ impl RibbonApp {
                         let tip_size = galley.size() + pad;
                         let tip_y = match self.config.edge {
                             DockEdge::Bottom => {
-                                (pill_rect.top() - geom.mag_extra * 0.65 - tip_size.y * 0.5 - 6.0)
-                                    .max(tip_size.y * 0.5 + 2.0)
+                                let base_top = if self.fan_open && anchor.y < pill_rect.top() {
+                                    anchor.y - geom.fan_btn_size * 0.5
+                                } else {
+                                    pill_rect.top() - geom.mag_extra * 0.65
+                                };
+                                (base_top - tip_size.y * 0.5 - 6.0).max(tip_size.y * 0.5 + 2.0)
                             }
                             DockEdge::Top => {
-                                (pill_rect.bottom() + geom.mag_extra * 0.65 + tip_size.y * 0.5 + 6.0)
+                                let base_bot = if self.fan_open && anchor.y > pill_rect.bottom() {
+                                    anchor.y + geom.fan_btn_size * 0.5
+                                } else {
+                                    pill_rect.bottom() + geom.mag_extra * 0.65
+                                };
+                                (base_bot + tip_size.y * 0.5 + 6.0)
                                     .min(full_rect.bottom() - tip_size.y * 0.5 - 2.0)
                             }
                             _ => anchor.y,
@@ -844,18 +1007,18 @@ impl RibbonApp {
                 close_requested = true;
             }
 
-            // Allow dragging & dropping files onto the manager window too!
+            // Allow dragging & dropping files onto the manager window too (resolving shortcuts!)
             let dropped = child_ctx.input(|i| i.raw.dropped_files.clone());
             if !dropped.is_empty() {
                 for file in dropped {
                     if let Some(path) = file.path {
-                        let path_str = path.to_string_lossy().to_string();
-                        let name = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Εφαρμογή".to_string());
-                        self.config.add_app(name, path_str, None);
+                        let raw = path.to_string_lossy().to_string();
+                        let resolved = win_shell::resolve_shortcut_target(&raw);
+                        self.config.add_app(
+                            resolved.name,
+                            resolved.path,
+                            resolved.custom_icon_path,
+                        );
                     }
                 }
                 self.save_config();
@@ -917,17 +1080,24 @@ impl RibbonApp {
                     .add_filter("Όλα τα αρχεία", &["*"])
                     .pick_file()
                 {
-                    let name = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Νέα εφαρμογή".to_string());
+                    let raw = path.to_string_lossy().to_string();
+                    let resolved = win_shell::resolve_shortcut_target(&raw);
                     self.editor_draft = Some(AppEditorDraft {
                         editing_id: None,
-                        name,
-                        path: path.to_string_lossy().to_string(),
-                        custom_icon_path: String::new(),
+                        name: resolved.name,
+                        path: resolved.path,
+                        custom_icon_path: resolved.custom_icon_path.unwrap_or_default(),
                     });
                 }
+            }
+
+            if ui
+                .button("+ Διαχωριστικό ( | )")
+                .on_hover_text("Προσθέτει απαλή διαχωριστική γραμμή ομάδας όπως στο iMac Dock")
+                .clicked()
+            {
+                self.config.add_separator();
+                changed = true;
             }
 
             if ui.button("Χειροκίνητη προσθήκη").clicked() {
@@ -936,8 +1106,8 @@ impl RibbonApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button("Επαναφορά αρχικών")
-                    .on_hover_text("Επαναφέρει τις 7 αρχικές εφαρμογές δοκιμής")
+                    .button("Εισαγωγή από Taskbar")
+                    .on_hover_text("Φορτώνει τις καρφιτσωμένες εφαρμογές από τη γραμμή εργασιών")
                     .clicked()
                 {
                     let defaults = AppConfig::default();
@@ -952,7 +1122,7 @@ impl RibbonApp {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Συμβουλή: Μπορείτε επίσης να σύρετε (Drag & Drop) συντομεύσεις ή αρχεία κατευθείαν πάνω στο Ribbon. Δεξί κλικ σε κάθε εικονίδιο στο Ribbon ανοίγει το μενού των Windows.",
+                "Συμβουλή: Σύρετε οποιαδήποτε συντόμευση (Drag & Drop) πάνω στο Ribbon — το myRibbon εντοπίζει αυτόματα το τελικό εκτελέσιμο αρχείο. Χρησιμοποιήστε «+ Διαχωριστικό» και τα βελάκια ▲/▼ για ομαδοποίηση.",
             )
             .small()
             .weak(),
@@ -1005,12 +1175,17 @@ impl RibbonApp {
                                         .add_filter("Όλα τα αρχεία", &["*"])
                                         .pick_file()
                                     {
+                                        let raw = p.to_string_lossy().to_string();
+                                        let resolved = win_shell::resolve_shortcut_target(&raw);
                                         if draft.name.trim().is_empty() {
-                                            if let Some(stem) = p.file_stem() {
-                                                draft.name = stem.to_string_lossy().to_string();
+                                            draft.name = resolved.name;
+                                        }
+                                        draft.path = resolved.path;
+                                        if draft.custom_icon_path.trim().is_empty() {
+                                            if let Some(ic) = resolved.custom_icon_path {
+                                                draft.custom_icon_path = ic;
                                             }
                                         }
-                                        draft.path = p.to_string_lossy().to_string();
                                     }
                                 }
                             });
@@ -1119,20 +1294,28 @@ impl RibbonApp {
                         .corner_radius(CornerRadius::same(10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let tex = self.icon_cache.get_or_load(child_ctx, app);
-                                ui.image((tex.id(), Vec2::splat(34.0)));
-                                ui.add_space(6.0);
+                                if app.is_separator {
+                                    ui.label(
+                                        egui::RichText::new("────────  Διαχωριστικό ομάδας  ────────")
+                                            .weak()
+                                            .italics(),
+                                    );
+                                } else {
+                                    let tex = self.icon_cache.get_or_load(child_ctx, app);
+                                    ui.image((tex.id(), Vec2::splat(34.0)));
+                                    ui.add_space(6.0);
 
-                                ui.vertical(|ui| {
-                                    ui.strong(&app.name);
-                                    let exists = Path::new(&app.path).exists();
-                                    let path_text = egui::RichText::new(&app.path).small();
-                                    if exists {
-                                        ui.label(path_text.weak());
-                                    } else {
-                                        ui.label(path_text.color(Color32::from_rgb(239, 68, 68)));
-                                    }
-                                });
+                                    ui.vertical(|ui| {
+                                        ui.strong(&app.name);
+                                        let exists = Path::new(&app.path).exists();
+                                        let path_text = egui::RichText::new(&app.path).small();
+                                        if exists {
+                                            ui.label(path_text.weak());
+                                        } else {
+                                            ui.label(path_text.color(Color32::from_rgb(239, 68, 68)));
+                                        }
+                                    });
+                                }
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1144,7 +1327,7 @@ impl RibbonApp {
                                         {
                                             remove_idx = Some(idx);
                                         }
-                                        if ui.button("Επεξεργασία").clicked() {
+                                        if !app.is_separator && ui.button("Επεξεργασία").clicked() {
                                             edit_entry = Some(app.clone());
                                         }
                                         if ui
@@ -1508,34 +1691,44 @@ impl eframe::App for RibbonApp {
 // Dock Layout & Screen Edge Geometry Math
 // ============================================================================
 
-fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
+fn compute_dock_geometry(config: &AppConfig, fan_active: bool) -> DockGeometry {
     let horizontal = config.edge.is_horizontal();
     let icon_size = config.icon_size.clamp(28.0, 96.0);
     let icon_gap = (icon_size * 0.20).clamp(6.0, 16.0);
     let pill_pad = (icon_size * 0.22).clamp(8.0, 16.0);
+    let sep_slot_width = 12.0_f32;
     let mag_extra = (icon_size * (config.magnification - 1.0)).ceil().max(4.0);
     let bounce_headroom = (icon_size * 0.42).clamp(14.0, 24.0);
-    let anim_headroom = (mag_extra + bounce_headroom * 0.75).max(bounce_headroom + 6.0);
 
-    let app_count = config.apps.len().max(1);
-    let apps_span = app_count as f32 * icon_size + (app_count.saturating_sub(1)) as f32 * icon_gap;
+    let fan_radius = (icon_size * 0.95).clamp(48.0, 62.0);
+    let fan_btn_size = 30.0_f32;
 
-    // Responsive control cluster: compact 2x2 grid when icon_size >= 40, else 1x4 strip
-    let controls_two_tier = icon_size >= 40.0;
-    let control_gap = 4.0f32;
-    let control_btn_size = if controls_two_tier {
-        ((icon_size - control_gap) * 0.5).clamp(20.0, 30.0)
+    let mut anim_headroom = (mag_extra + bounce_headroom * 0.75).max(bounce_headroom + 6.0);
+    if fan_active {
+        // Ensure full fan arc + button radius fits cleanly inward without moving pill_rect
+        let fan_inward = (fan_radius + fan_btn_size * 0.5 - icon_size * 0.5).max(0.0) + 12.0;
+        anim_headroom = anim_headroom.max(fan_inward);
+    }
+
+    let apps_span = if config.apps.is_empty() {
+        icon_size
     } else {
-        24.0f32
+        let mut total = 0.0_f32;
+        for (i, entry) in config.apps.iter().enumerate() {
+            if i > 0 {
+                total += icon_gap;
+            }
+            total += if entry.is_separator {
+                sep_slot_width
+            } else {
+                icon_size
+            };
+        }
+        total
     };
 
-    let (controls_main_span, controls_cross_span) = if controls_two_tier {
-        let side = 2.0 * control_btn_size + control_gap;
-        (side, side)
-    } else {
-        (4.0 * control_btn_size + 3.0 * control_gap, control_btn_size)
-    };
-
+    // Single sleek gear button at the far right (horizontal) or far bottom (vertical)
+    let gear_size = (icon_size * 0.68).clamp(26.0, 36.0);
     let grip_main = 16.0f32;
     let grip_gap = 8.0f32;
     let divider_pad = 10.0f32;
@@ -1546,18 +1739,18 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
         + apps_span
         + divider_pad * 2.0
         + 1.5
-        + controls_main_span
+        + gear_size
         + pill_pad;
 
-    let pill_cross = icon_size.max(controls_cross_span) + pill_pad * 2.0;
-
+    let pill_cross = icon_size.max(gear_size) + pill_pad * 2.0;
     let shadow_margin = 8.0f32;
 
     if horizontal {
         let inward_headroom = anim_headroom + 34.0;
-        let side_margin = 28.0f32;
+        let left_margin = 28.0f32;
+        let right_margin = if fan_active { 46.0f32 } else { 28.0f32 };
 
-        let win_w = pill_main + side_margin * 2.0;
+        let win_w = pill_main + left_margin + right_margin;
         let win_h = pill_cross + inward_headroom + shadow_margin;
 
         let pill_top = match config.edge {
@@ -1566,7 +1759,7 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
             _ => unreachable!(),
         };
         let pill_rect = Rect::from_min_size(
-            Pos2::new(side_margin, pill_top),
+            Pos2::new(left_margin, pill_top),
             Vec2::new(pill_main, pill_cross),
         );
 
@@ -1583,8 +1776,9 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
         let divider_a = Pos2::new(div_x, pill_rect.top() + pill_pad * 0.9);
         let divider_b = Pos2::new(div_x, pill_rect.bottom() - pill_pad * 0.9);
 
-        let ctrl_x = div_x + 1.5 + divider_pad;
-        let ctrl_y = pill_rect.center().y - controls_cross_span * 0.5;
+        let gear_x = div_x + 1.5 + divider_pad;
+        let gear_y = pill_rect.center().y - gear_size * 0.5;
+        let gear_rect = Rect::from_min_size(Pos2::new(gear_x, gear_y), Vec2::splat(gear_size));
 
         DockGeometry {
             window_size: Vec2::new(win_w.ceil(), win_h.ceil()),
@@ -1593,18 +1787,18 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
             apps_origin,
             divider_a,
             divider_b,
-            controls_origin: Pos2::new(ctrl_x, ctrl_y),
-            control_btn_size,
-            control_gap,
-            controls_two_tier,
+            gear_rect,
             icon_gap,
+            sep_slot_width,
             mag_extra,
+            fan_radius,
+            fan_btn_size,
         }
     } else {
         // Vertical dock (Left or Right)
-        let inward_headroom = anim_headroom + 10.0;
-        let top_tooltip_margin = 44.0f32; // Space above pill for wrapped hover tooltip
-        let bottom_margin = shadow_margin;
+        let inward_headroom = anim_headroom + 14.0;
+        let top_tooltip_margin = 44.0f32;
+        let bottom_margin = if fan_active { 42.0f32 } else { shadow_margin };
 
         let win_w = (pill_cross + inward_headroom + shadow_margin).max(96.0);
         let win_h = pill_main + top_tooltip_margin + bottom_margin;
@@ -1632,8 +1826,9 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
         let divider_a = Pos2::new(pill_rect.left() + pill_pad * 0.9, div_y);
         let divider_b = Pos2::new(pill_rect.right() - pill_pad * 0.9, div_y);
 
-        let ctrl_x = pill_rect.center().x - controls_cross_span * 0.5;
-        let ctrl_y = div_y + 1.5 + divider_pad;
+        let gear_x = pill_rect.center().x - gear_size * 0.5;
+        let gear_y = div_y + 1.5 + divider_pad;
+        let gear_rect = Rect::from_min_size(Pos2::new(gear_x, gear_y), Vec2::splat(gear_size));
 
         DockGeometry {
             window_size: Vec2::new(win_w.ceil(), win_h.ceil()),
@@ -1642,12 +1837,12 @@ fn compute_dock_geometry(config: &AppConfig) -> DockGeometry {
             apps_origin,
             divider_a,
             divider_b,
-            controls_origin: Pos2::new(ctrl_x, ctrl_y),
-            control_btn_size,
-            control_gap,
-            controls_two_tier,
+            gear_rect,
             icon_gap,
+            sep_slot_width,
             mag_extra,
+            fan_radius,
+            fan_btn_size,
         }
     }
 }
