@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=assets/myRibbon.ico");
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();

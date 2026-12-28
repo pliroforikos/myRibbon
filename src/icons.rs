@@ -135,70 +135,23 @@ fn generate_fallback_squircle_icon(name: &str) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([size, size], &pixels)
 }
 
-/// Generate the taskbar & window icon for myRibbon itself.
+/// Load the embedded iMac-style myRibbon icon for the taskbar & window titlebar.
 pub fn generate_window_icon() -> egui::IconData {
-    let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let s = size as f32;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            // Rounded squircle background
-            let pad = 3.0;
-            let r = 14.0;
-            let dx = (fx - s * 0.5).abs() - (s * 0.5 - pad - r);
-            let dy = (fy - s * 0.5).abs() - (s * 0.5 - pad - r);
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
-            let alpha = (0.5 - dist).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
-            }
-
-            let t = fy / s;
-            let mut red = (30.0 * (1.0 - t) + 15.0 * t) as f32;
-            let mut grn = (64.0 * (1.0 - t) + 23.0 * t) as f32;
-            let mut blu = (175.0 * (1.0 - t) + 62.0 * t) as f32;
-
-            // Mini dock pill near the bottom
-            let ddx = (fx - s * 0.5).abs() - 16.0;
-            let ddy = (fy - 44.0).abs() - 4.0;
-            let ddist = ddx.max(0.0).hypot(ddy.max(0.0)) + ddx.max(ddy).min(0.0) - 5.0;
-            let pill_a = (0.5 - ddist).clamp(0.0, 1.0) * 0.35;
-            red = red * (1.0 - pill_a) + 255.0 * pill_a;
-            grn = grn * (1.0 - pill_a) + 255.0 * pill_a;
-            blu = blu * (1.0 - pill_a) + 255.0 * pill_a;
-
-            // Three colorful macOS-style mini app dots inside the dock
-            let dots: [(f32, f32, f32, [f32; 3]); 3] = [
-                (20.0, 38.0, 5.2, [56.0, 189.0, 248.0]),
-                (32.0, 35.0, 6.2, [168.0, 85.0, 247.0]),
-                (44.0, 38.0, 5.2, [52.0, 211.0, 153.0]),
-            ];
-            for (cx, cy, rad, col) in dots {
-                let d = (fx - cx).hypot(fy - cy) - rad;
-                let a = (0.5 - d).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    red = red * (1.0 - a) + col[0] * a;
-                    grn = grn * (1.0 - a) + col[1] * a;
-                    blu = blu * (1.0 - a) + col[2] * a;
-                }
-            }
-
-            let idx = (y * size + x) * 4;
-            rgba[idx] = red.clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = grn.clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = blu.clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = (alpha * 255.0) as u8;
-        }
+    const ICON_PNG: &[u8] = include_bytes!("../assets/myRibbon.png");
+    if let Ok(img) = image::load_from_memory(ICON_PNG) {
+        let rgba = img.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        return egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        };
     }
 
     egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: vec![0; 16 * 16 * 4],
+        width: 16,
+        height: 16,
     }
 }
 
