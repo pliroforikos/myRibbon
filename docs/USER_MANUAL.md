@@ -15,7 +15,7 @@
 ## 1. Εγκατάσταση
 
 ### Windows
-1. Κατεβάστε το αρχείο `myRibbon-Setup-0.1.0.exe` από τη σελίδα [Releases](https://github.com/pliroforikos/myRibbon/releases).
+1. Κατεβάστε το αρχείο `myRibbon-Setup-0.2.0.exe` από τη σελίδα [Releases](https://github.com/pliroforikos/myRibbon/releases).
 2. Εκτελέστε τον οδηγό εγκατάστασης.
 3. Προαιρετικά επιλέξτε:
    - **Εικονίδιο στην Επιφάνεια Εργασίας**
@@ -23,13 +23,13 @@
 
 ### Linux (Ubuntu / Debian / Mint / Pop!_OS)
 ```bash
-sudo apt install ./myRibbon_0.1.0_amd64.deb
+sudo apt install ./myRibbon_0.2.0_amd64.deb
 ```
 
 ### Linux (Οποιαδήποτε διανομή — Portable `.tar.gz`)
 ```bash
-tar -xzf myRibbon-linux-x86_64-0.1.0.tar.gz
-cd myRibbon-linux-x86_64-0.1.0
+tar -xzf myRibbon-linux-x86_64-0.2.0.tar.gz
+cd myRibbon-linux-x86_64-0.2.0
 ./install.sh            # ή ./install.sh --autostart
 ```
 
@@ -95,3 +95,10 @@ cd myRibbon-linux-x86_64-0.1.0
 - **Μέγεθος εικονιδίων** (`28 – 96 px`), **Μεγέθυνση στο hover** (`1.0× – 1.5×`), **Στρογγυλεμένες άκρες** και **Απόσταση από την άκρη**.
 - **Dark & Light Mode** με έτοιμα προφίλ χρωμάτων (`macOS Dark`, `macOS Light`, `Midnight Blue`, `Emerald Glass`, `Warm Sand`).
 - **Αδιαφάνεια φόντου (`10% – 95%`)** και πλήρη επιλογή χρωμάτων (φόντο, χρώμα έμφασης, εικονίδια ελέγχου, tooltips).
+
+---
+
+## 8. Γλώσσα & Αυτόματες Ενημερώσεις
+
+- **Αυτόματη επιλογή γλώσσας**: Το myRibbon ξεκινά αυτόματα στα **Ελληνικά** σε ελληνικά Windows/Linux και στα **Αγγλικά** σε κάθε άλλο σύστημα. Μπορείτε να αλλάξετε γλώσσα ανά πάσα στιγμή από **Ρυθμίσεις → Γλώσσα & Ενημερώσεις**.
+- **Αυτόματες ενημερώσεις**: Κατά την εκκίνηση ελέγχει στο παρασκήνιο τα GitHub Releases. Όταν υπάρξει νεότερη έκδοση, εμφανίζεται μια διακριτική πράσινη κουκκίδα στο γρανάζι **⚙** και το κουμπί **«Ενημέρωση τώρα»** στις Ρυθμίσεις για αυτόματη λήψη και εγκατάσταση με 1 κλικ.

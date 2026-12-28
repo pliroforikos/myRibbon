@@ -23,6 +23,8 @@
 - **Quick Window Controls (Gear Fan Menu)**: A sleek collapsible gear button at the far right expands Settings, Pin Always-on-Top, Minimize, and Close in a smooth radial fan arc.
 - **App Grouping**: Organize icons into clean groups separated by subtle macOS-style vertical (or horizontal) hairline dividers.
 - **Smart Drag & Drop**: Dropping shortcuts (even chained `.lnk` → `.lnk` → `.exe`) automatically resolves and links the final target executable.
+- **Bilingual UI (Greek & English)**: Automatically starts in Greek on Greek Windows/Linux and in English on all other systems, with live language switching in Settings.
+- **Automatic Updates**: Automatically checks GitHub Releases on startup, displays a subtle badge on the gear icon when a new version is out, and supports 1-click download & seamless upgrade.
 - **Auto-Discovery**: Starts by automatically detecting pinned Windows Taskbar shortcuts (or common desktop apps on Linux).
 
 ## User Manual / Εγχειρίδιο Χρήσης
@@ -32,21 +34,21 @@
 ## Installation
 
 ### Windows
-Download and run `myRibbon-Setup-0.1.0.exe` from [Releases](https://github.com/pliroforikos/myRibbon/releases).
+Download and run `myRibbon-Setup-0.2.0.exe` from [Releases](https://github.com/pliroforikos/myRibbon/releases).
 
 ### Linux (Debian / Ubuntu / Mint / Pop!_OS)
-Download `myRibbon_0.1.0_amd64.deb` from [Releases](https://github.com/pliroforikos/myRibbon/releases) and install:
+Download `myRibbon_0.2.0_amd64.deb` from [Releases](https://github.com/pliroforikos/myRibbon/releases) and install:
 
 ```bash
-sudo apt install ./myRibbon_0.1.0_amd64.deb
+sudo apt install ./myRibbon_0.2.0_amd64.deb
 ```
 
 ### Linux (Any Distribution — Portable `.tar.gz`)
-Download `myRibbon-linux-x86_64-0.1.0.tar.gz` from [Releases](https://github.com/pliroforikos/myRibbon/releases):
+Download `myRibbon-linux-x86_64-0.2.0.tar.gz` from [Releases](https://github.com/pliroforikos/myRibbon/releases):
 
 ```bash
-tar -xzf myRibbon-linux-x86_64-0.1.0.tar.gz
-cd myRibbon-linux-x86_64-0.1.0
+tar -xzf myRibbon-linux-x86_64-0.2.0.tar.gz
+cd myRibbon-linux-x86_64-0.2.0
 ./install.sh            # or ./install.sh --autostart
 ```
 

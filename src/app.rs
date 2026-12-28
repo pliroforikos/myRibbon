@@ -1,7 +1,9 @@
 use crate::config::{
     AppConfig, AppEntry, DockEdge, ThemeMode, ThemePalette, color32_to_rgba, rgba_to_color32,
 };
+use crate::i18n::{self, Language};
 use crate::icons::{self, IconCache};
+use crate::updater::{self, UpdateState};
 use crate::win_shell::{self, MonitorWorkArea};
 use egui::{
     Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
@@ -9,7 +11,7 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -79,6 +81,10 @@ pub struct RibbonApp {
     manager_tab: ManagerTab,
     editor_draft: Option<AppEditorDraft>,
     status_toast: Option<(String, Instant)>,
+
+    // Auto-update state
+    update_state: Arc<Mutex<UpdateState>>,
+    startup_update_checked: bool,
 }
 
 impl RibbonApp {
@@ -103,7 +109,16 @@ impl RibbonApp {
             manager_tab: ManagerTab::Icons,
             editor_draft: None,
             status_toast: None,
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            startup_update_checked: false,
         }
+    }
+
+    fn current_update_state(&self) -> UpdateState {
+        self.update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateState::Idle)
     }
 
     pub fn initial_window_size(config: &AppConfig) -> Vec2 {
@@ -112,7 +127,8 @@ impl RibbonApp {
 
     fn save_config(&mut self) {
         if let Err(e) = self.config.save() {
-            self.set_toast(format!("Σφάλμα αποθήκευσης: {e}"));
+            let prefix = i18n::tr(self.config.language).save_error_prefix;
+            self.set_toast(format!("{prefix}: {e}"));
         }
     }
 
@@ -209,10 +225,11 @@ impl RibbonApp {
         if added > 0 {
             self.save_config();
             self.needs_reposition = true;
+            let s = i18n::tr(self.config.language);
             self.set_toast(if added == 1 {
-                "Προστέθηκε η εφαρμογή (τελικός στόχος)".to_string()
+                s.added_single_toast.to_string()
             } else {
-                format!("Προστέθηκαν {added} εφαρμογές στο Ribbon")
+                i18n::added_multi_toast(self.config.language, added)
             });
         }
     }
@@ -290,6 +307,23 @@ impl RibbonApp {
     }
 
     fn render_dock(&mut self, ctx: &egui::Context) {
+        // Trigger non-blocking startup update check once
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            if self.config.auto_check_updates {
+                updater::check_for_updates_async(self.update_state.clone(), ctx.clone(), true);
+            }
+        }
+
+        let upd_state = self.current_update_state();
+        if matches!(upd_state, UpdateState::ReadyToExit) {
+            self.save_config();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let has_update_available = matches!(upd_state, UpdateState::Available(_));
+        let s = i18n::tr(self.config.language);
+
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let target_fan = if self.fan_open && !self.dragging {
             1.0_f32
@@ -356,10 +390,7 @@ impl RibbonApp {
                         Stroke::new(2.0_f32, accent),
                         StrokeKind::Inside,
                     );
-                    hovered_tooltip = Some((
-                        "+ Αφήστε εδώ για προσθήκη στο Ribbon".to_string(),
-                        pill_rect.center(),
-                    ));
+                    hovered_tooltip = Some((s.drop_here_hint.to_string(), pill_rect.center()));
                 }
 
                 // Drag interaction ONLY on the dedicated drag grip (6 dots) so clicking icons never triggers accidental drag!
@@ -386,10 +417,7 @@ impl RibbonApp {
                     }
                 }
                 if grip_resp.hovered() && !self.dragging {
-                    hovered_tooltip = Some((
-                        "Σύρετε σε οποιαδήποτε άκρη της οθόνης".to_string(),
-                        geom.grip_rect.center(),
-                    ));
+                    hovered_tooltip = Some((s.drag_to_edge_tip.to_string(), geom.grip_rect.center()));
                 }
 
                 let grip_col = Color32::from_rgba_unmultiplied(
@@ -467,7 +495,7 @@ impl RibbonApp {
                         self.manager_tab = ManagerTab::Icons;
                     }
                     if resp.hovered() {
-                        hovered_tooltip = Some(("Προσθήκη εφαρμογής".to_string(), empty_rect.center()));
+                        hovered_tooltip = Some((s.add_app_tooltip.to_string(), empty_rect.center()));
                     }
                 } else {
                     let apps_snapshot: Vec<AppEntry> = self.config.apps.clone();
@@ -655,20 +683,20 @@ impl RibbonApp {
                         }
                         #[cfg(not(windows))]
                         resp.context_menu(|ui| {
-                            if ui.button("Άνοιγμα").clicked() {
+                            if ui.button(s.ctx_open).clicked() {
                                 app_to_launch = Some((app.id, app.name.clone(), app.path.clone()));
                                 ui.close_menu();
                             }
-                            if ui.button("Άνοιγμα φακέλου").clicked() {
+                            if ui.button(s.ctx_open_folder).clicked() {
                                 win_shell::open_containing_folder(&app.path);
                                 ui.close_menu();
                             }
-                            if ui.button("Αντιγραφή διαδρομής").clicked() {
+                            if ui.button(s.ctx_copy_path).clicked() {
                                 ui.ctx().copy_text(app.path.clone());
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Επεξεργασία...").clicked() {
+                            if ui.button(s.ctx_edit).clicked() {
                                 self.manager_open = true;
                                 self.manager_tab = ManagerTab::Icons;
                                 self.editor_draft = Some(AppEditorDraft {
@@ -842,16 +870,16 @@ impl RibbonApp {
                         if resp.hovered() && self.fan_open {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             let tip = match action {
-                                FanAction::Settings => "Ρυθμίσεις & Εικονίδια",
+                                FanAction::Settings => s.settings_and_icons_tip,
                                 FanAction::Pin => {
                                     if self.config.always_on_top {
-                                        "Ξεκαρφίτσωμα από πάνω"
+                                        s.unpin_tip
                                     } else {
-                                        "Καρφίτσωμα πάνω από τις εφαρμογές"
+                                        s.pin_tip
                                     }
                                 }
-                                FanAction::Minimize => "Ελαχιστοποίηση",
-                                FanAction::Close => "Κλείσιμο",
+                                FanAction::Minimize => s.minimize_tip,
+                                FanAction::Close => s.close_tip,
                             };
                             hovered_tooltip = Some((tip.to_string(), center));
                         }
@@ -904,10 +932,21 @@ impl RibbonApp {
                 let gear_angle = self.fan_progress * (std::f32::consts::PI / 3.0);
                 icons::paint_gear_icon(painter, gear_rect, gear_angle, gear_col);
 
+                // Subtle green notification badge on the gear icon when a newer version is available
+                if has_update_available {
+                    let badge_pos = Pos2::new(gear_rect.right() - 4.0, gear_rect.top() + 4.0);
+                    painter.circle_filled(badge_pos, 4.2, Color32::from_rgb(16, 185, 129));
+                }
+
                 if gear_resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     if !self.fan_open {
-                        hovered_tooltip = Some(("Μενού ελέγχου".to_string(), gear_center));
+                        let tip = if has_update_available {
+                            s.update_new_version_tip
+                        } else {
+                            s.control_menu_tip
+                        };
+                        hovered_tooltip = Some((tip.to_string(), gear_center));
                     }
                 }
                 if gear_resp.clicked() {
@@ -1023,19 +1062,21 @@ impl RibbonApp {
             return;
         }
 
+        let s = i18n::tr(self.config.language);
         let viewport_id = ViewportId::from_hash_of("my_ribbon_manager_window");
         let builder = ViewportBuilder::default()
-            .with_title("myRibbon — Επεξεργασία Εικονιδίων & Ρυθμίσεις")
-            .with_inner_size([600.0, 560.0])
-            .with_min_inner_size([480.0, 420.0])
+            .with_title(s.manager_title)
+            .with_inner_size([620.0, 610.0])
+            .with_min_inner_size([480.0, 440.0])
             .with_decorations(true)
             .with_transparent(false)
             .with_icon(icons::generate_window_icon());
 
         let mut close_requested = false;
+        let root_ctx = ctx.clone();
 
         ctx.show_viewport_immediate(viewport_id, builder, |child_ctx, _class| {
-            // Sync visuals with active Dark / Light mode
+            let s = i18n::tr(self.config.language);
             let visuals = match self.config.theme_mode {
                 ThemeMode::Dark => egui::Visuals::dark(),
                 ThemeMode::Light => egui::Visuals::light(),
@@ -1046,7 +1087,6 @@ impl RibbonApp {
                 close_requested = true;
             }
 
-            // Allow dragging & dropping files onto the manager window too (resolving shortcuts!)
             let dropped = child_ctx.input(|i| i.raw.dropped_files.clone());
             if !dropped.is_empty() {
                 for file in dropped {
@@ -1074,17 +1114,64 @@ impl RibbonApp {
                     ui.horizontal(|ui| {
                         ui.heading("myRibbon");
                         ui.add_space(12.0);
-                        ui.selectable_value(
-                            &mut self.manager_tab,
-                            ManagerTab::Icons,
-                            "Εικονίδια & Εφαρμογές",
-                        );
+                        ui.selectable_value(&mut self.manager_tab, ManagerTab::Icons, s.tab_icons);
                         ui.selectable_value(
                             &mut self.manager_tab,
                             ManagerTab::Appearance,
-                            "Εμφάνιση, Χρώματα & Θέση",
+                            s.tab_appearance,
                         );
                     });
+
+                    let upd = self.current_update_state();
+                    match upd {
+                        UpdateState::Available(info) => {
+                            ui.add_space(8.0);
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 34))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(format!(
+                                            "{} v{}  (v{})",
+                                            s.update_available_prefix,
+                                            info.version,
+                                            updater::CURRENT_VERSION
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button(s.btn_open_release).clicked() {
+                                                    let _ = win_shell::launch_item(&info.html_url);
+                                                }
+                                                if ui.button(s.btn_update_now).clicked() {
+                                                    updater::download_and_install_async(
+                                                        info.clone(),
+                                                        self.update_state.clone(),
+                                                        root_ctx.clone(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                        UpdateState::Downloading(info) => {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("{} v{}", s.update_downloading, info.version));
+                            });
+                        }
+                        UpdateState::Installing => {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(s.update_installing);
+                            });
+                        }
+                        _ => {}
+                    }
                 });
 
             egui::CentralPanel::default()
@@ -1095,7 +1182,7 @@ impl RibbonApp {
                 )
                 .show(child_ctx, |ui| match self.manager_tab {
                     ManagerTab::Icons => self.render_icons_tab(ui, child_ctx),
-                    ManagerTab::Appearance => self.render_appearance_tab(ui),
+                    ManagerTab::Appearance => self.render_appearance_tab(ui, &root_ctx),
                 });
         });
 
@@ -1106,17 +1193,18 @@ impl RibbonApp {
     }
 
     fn render_icons_tab(&mut self, ui: &mut egui::Ui, child_ctx: &egui::Context) {
+        let s = i18n::tr(self.config.language);
         let mut changed = false;
 
         ui.horizontal(|ui| {
-            if ui.button("+ Προσθήκη εφαρμογής...").clicked() {
+            if ui.button(s.btn_add_app).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Επιλογή εφαρμογής ή συντόμευσης")
+                    .set_title(s.dlg_pick_app_title)
                     .add_filter(
-                        "Εφαρμογές & Συντομεύσεις",
+                        s.dlg_filter_apps,
                         &["lnk", "exe", "bat", "cmd", "url", "msi", "desktop", "AppImage", "sh"],
                     )
-                    .add_filter("Όλα τα αρχεία", &["*"])
+                    .add_filter(s.dlg_filter_all, &["*"])
                     .pick_file()
                 {
                     let raw = path.to_string_lossy().to_string();
@@ -1131,22 +1219,22 @@ impl RibbonApp {
             }
 
             if ui
-                .button("+ Διαχωριστικό ( | )")
-                .on_hover_text("Προσθέτει απαλή διαχωριστική γραμμή ομάδας όπως στο iMac Dock")
+                .button(s.btn_add_separator)
+                .on_hover_text(s.btn_add_separator_tip)
                 .clicked()
             {
                 self.config.add_separator();
                 changed = true;
             }
 
-            if ui.button("Χειροκίνητη προσθήκη").clicked() {
+            if ui.button(s.btn_manual_add).clicked() {
                 self.editor_draft = Some(AppEditorDraft::default());
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button("Εισαγωγή από Taskbar")
-                    .on_hover_text("Φορτώνει τις καρφιτσωμένες εφαρμογές από τη γραμμή εργασιών")
+                    .button(s.btn_import_taskbar)
+                    .on_hover_text(s.btn_import_taskbar_tip)
                     .clicked()
                 {
                     let defaults = AppConfig::default();
@@ -1159,13 +1247,7 @@ impl RibbonApp {
         });
 
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "Συμβουλή: Σύρετε οποιαδήποτε συντόμευση (Drag & Drop) πάνω στο Ribbon — το myRibbon εντοπίζει αυτόματα το τελικό εκτελέσιμο αρχείο. Χρησιμοποιήστε «+ Διαχωριστικό» και τα βελάκια ▲/▼ για ομαδοποίηση.",
-            )
-            .small()
-            .weak(),
-        );
+        ui.label(egui::RichText::new(s.icons_hint).small().weak());
         ui.add_space(10.0);
 
         // Inline Add / Edit Form
@@ -1178,9 +1260,9 @@ impl RibbonApp {
                 .corner_radius(CornerRadius::same(10))
                 .show(ui, |ui| {
                     let title = if draft.editing_id.is_some() {
-                        "Επεξεργασία εφαρμογής"
+                        s.edit_app_title
                     } else {
-                        "Νέα εφαρμογή"
+                        s.new_app_title
                     };
                     ui.strong(title);
                     ui.add_space(6.0);
@@ -1189,29 +1271,29 @@ impl RibbonApp {
                         .num_columns(2)
                         .spacing([10.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label("Όνομα:");
+                            ui.label(s.label_name);
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.name)
                                     .desired_width(360.0)
-                                    .hint_text("π.χ. myWhiteboard"),
+                                    .hint_text(s.hint_name),
                             );
                             ui.end_row();
 
-                            ui.label("Διαδρομή:");
+                            ui.label(s.label_path);
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut draft.path)
                                         .desired_width(290.0)
-                                        .hint_text(r"C:\...\app.exe ή .lnk"),
+                                        .hint_text(s.hint_path),
                                 );
-                                if ui.button("Αναζήτηση...").clicked() {
+                                if ui.button(s.btn_browse).clicked() {
                                     if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("Επιλογή αρχείου εφαρμογής")
+                                        .set_title(s.dlg_pick_app_title)
                                         .add_filter(
-                                            "Εφαρμογές & Συντομεύσεις",
+                                            s.dlg_filter_apps,
                                             &["lnk", "exe", "bat", "cmd", "url", "desktop", "AppImage", "sh"],
                                         )
-                                        .add_filter("Όλα τα αρχεία", &["*"])
+                                        .add_filter(s.dlg_filter_all, &["*"])
                                         .pick_file()
                                     {
                                         let raw = p.to_string_lossy().to_string();
@@ -1230,18 +1312,18 @@ impl RibbonApp {
                             });
                             ui.end_row();
 
-                            ui.label("Προσαρμοσμένο εικονίδιο:");
+                            ui.label(s.label_custom_icon);
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut draft.custom_icon_path)
                                         .desired_width(235.0)
-                                        .hint_text("(Προαιρετικό — αυτόματο από Windows)"),
+                                        .hint_text(s.hint_custom_icon),
                                 );
-                                if ui.button("Επιλογή...").clicked() {
+                                if ui.button(s.btn_choose).clicked() {
                                     if let Some(p) = rfd::FileDialog::new()
-                                        .set_title("Επιλογή εικονιδίου")
+                                        .set_title(s.dlg_pick_icon_title)
                                         .add_filter(
-                                            "Εικονίδια & Εικόνες",
+                                            s.dlg_filter_icons,
                                             &["png", "ico", "svg", "jpg", "jpeg", "webp", "bmp", "exe"],
                                         )
                                         .pick_file()
@@ -1250,7 +1332,7 @@ impl RibbonApp {
                                     }
                                 }
                                 if !draft.custom_icon_path.is_empty()
-                                    && ui.button("Αυτόματο").clicked()
+                                    && ui.button(s.btn_auto).clicked()
                                 {
                                     draft.custom_icon_path.clear();
                                 }
@@ -1262,12 +1344,12 @@ impl RibbonApp {
                     ui.horizontal(|ui| {
                         let valid = !draft.path.trim().is_empty();
                         if ui
-                            .add_enabled(valid, egui::Button::new("Αποθήκευση"))
+                            .add_enabled(valid, egui::Button::new(s.btn_save))
                             .clicked()
                         {
                             commit_draft = true;
                         }
-                        if ui.button("Ακύρωση").clicked() {
+                        if ui.button(s.btn_cancel).clicked() {
                             close_draft = true;
                         }
                     });
@@ -1277,8 +1359,8 @@ impl RibbonApp {
                 let final_name = if draft.name.trim().is_empty() {
                     Path::new(draft.path.trim())
                         .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Εφαρμογή".to_string())
+                        .map(|st| st.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "App".to_string())
                 } else {
                     draft.name.trim().to_string()
                 };
@@ -1323,7 +1405,7 @@ impl RibbonApp {
                 if total == 0 {
                     ui.vertical_centered(|ui| {
                         ui.add_space(32.0);
-                        ui.label("Δεν υπάρχουν ακόμη εφαρμογές στο Ribbon.");
+                        ui.label(s.empty_apps_msg);
                     });
                 }
 
@@ -1335,7 +1417,7 @@ impl RibbonApp {
                             ui.horizontal(|ui| {
                                 if app.is_separator {
                                     ui.label(
-                                        egui::RichText::new("────────  Διαχωριστικό ομάδας  ────────")
+                                        egui::RichText::new(s.separator_row_label)
                                             .weak()
                                             .italics(),
                                     );
@@ -1347,8 +1429,8 @@ impl RibbonApp {
                                     ui.vertical(|ui| {
                                         ui.strong(&app.name);
                                         let exists = app.path.len() >= 6
-                                        && app.path[..6].eq_ignore_ascii_case("shell:")
-                                        || Path::new(&app.path).exists();
+                                            && app.path[..6].eq_ignore_ascii_case("shell:")
+                                            || Path::new(&app.path).exists();
                                         let path_text = egui::RichText::new(&app.path).small();
                                         if exists {
                                             ui.label(path_text.weak());
@@ -1362,25 +1444,25 @@ impl RibbonApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .button("Διαγραφή")
-                                            .on_hover_text("Αφαίρεση από το Ribbon")
+                                            .button(s.btn_delete)
+                                            .on_hover_text(s.btn_delete_tip)
                                             .clicked()
                                         {
                                             remove_idx = Some(idx);
                                         }
-                                        if !app.is_separator && ui.button("Επεξεργασία").clicked() {
+                                        if !app.is_separator && ui.button(s.btn_edit).clicked() {
                                             edit_entry = Some(app.clone());
                                         }
                                         if ui
                                             .add_enabled(idx + 1 < total, egui::Button::new("▼"))
-                                            .on_hover_text("Μετακίνηση κάτω / δεξιά")
+                                            .on_hover_text(s.tip_move_down)
                                             .clicked()
                                         {
                                             move_down = Some(idx);
                                         }
                                         if ui
                                             .add_enabled(idx > 0, egui::Button::new("▲"))
-                                            .on_hover_text("Μετακίνηση επάνω / αριστερά")
+                                            .on_hover_text(s.tip_move_up)
                                             .clicked()
                                         {
                                             move_up = Some(idx);
@@ -1421,18 +1503,117 @@ impl RibbonApp {
         }
     }
 
-    fn render_appearance_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_appearance_tab(&mut self, ui: &mut egui::Ui, root_ctx: &egui::Context) {
+        let lang = self.config.language;
+        let s = i18n::tr(lang);
         let mut changed = false;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // 0. Language & Automatic Updates
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(12))
+                    .corner_radius(CornerRadius::same(10))
+                    .show(ui, |ui| {
+                        ui.strong(s.sec_language_updates);
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(s.label_language);
+                            for candidate in [Language::Greek, Language::English] {
+                                if ui
+                                    .selectable_label(
+                                        self.config.language == candidate,
+                                        candidate.display_name(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.language = candidate;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        if ui
+                            .checkbox(&mut self.config.auto_check_updates, s.chk_auto_updates)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+
+                        ui.add_space(4.0);
+                        let upd = self.current_update_state();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} v{}",
+                                    s.current_version_label,
+                                    updater::CURRENT_VERSION
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(8.0);
+                            let busy = matches!(
+                                upd,
+                                UpdateState::Checking
+                                    | UpdateState::Downloading(_)
+                                    | UpdateState::Installing
+                            );
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(s.btn_check_updates))
+                                .clicked()
+                            {
+                                updater::check_for_updates_async(
+                                    self.update_state.clone(),
+                                    root_ctx.clone(),
+                                    false,
+                                );
+                            }
+
+                            match upd {
+                                UpdateState::Checking => {
+                                    ui.spinner();
+                                    ui.label(s.update_checking);
+                                }
+                                UpdateState::UpToDate => {
+                                    ui.label(
+                                        egui::RichText::new(s.update_up_to_date)
+                                            .color(Color32::from_rgb(16, 185, 129)),
+                                    );
+                                }
+                                UpdateState::Available(info) => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} v{}",
+                                            s.update_available_prefix, info.version
+                                        ))
+                                        .strong()
+                                        .color(Color32::from_rgb(16, 185, 129)),
+                                    );
+                                }
+                                UpdateState::Error(err) => {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .small()
+                                            .color(Color32::from_rgb(239, 68, 68)),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
                 // 1. Screen Edge & Pinning
                 egui::Frame::group(ui.style())
                     .inner_margin(egui::Margin::same(12))
                     .corner_radius(CornerRadius::same(10))
                     .show(ui, |ui| {
-                        ui.strong("Θέση στην οθόνη");
+                        ui.strong(s.sec_position);
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             for edge in [
@@ -1442,7 +1623,7 @@ impl RibbonApp {
                                 DockEdge::Right,
                             ] {
                                 if ui
-                                    .selectable_label(self.config.edge == edge, edge.label_gr())
+                                    .selectable_label(self.config.edge == edge, edge.label(lang))
                                     .clicked()
                                 {
                                     self.config.edge = edge;
@@ -1451,28 +1632,16 @@ impl RibbonApp {
                             }
                         });
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Μπορείτε επίσης να σύρετε το Ribbon με το ποντίκι σε οποιαδήποτε άκρη της οθόνης.",
-                            )
-                            .small()
-                            .weak(),
-                        );
+                        ui.label(egui::RichText::new(s.position_drag_hint).small().weak());
                         ui.add_space(6.0);
                         if ui
-                            .checkbox(
-                                &mut self.config.always_on_top,
-                                "Καρφίτσωμα πάντα πάνω από τις εφαρμογές",
-                            )
+                            .checkbox(&mut self.config.always_on_top, s.chk_always_on_top)
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(
-                                &mut self.config.show_labels_on_hover,
-                                "Εμφάνιση ονόματος εφαρμογής στο πέρασμα του ποντικιού",
-                            )
+                            .checkbox(&mut self.config.show_labels_on_hover, s.chk_hover_labels)
                             .changed()
                         {
                             changed = true;
@@ -1486,14 +1655,14 @@ impl RibbonApp {
                     .inner_margin(egui::Margin::same(12))
                     .corner_radius(CornerRadius::same(10))
                     .show(ui, |ui| {
-                        ui.strong("Μέγεθος Εικονιδίων & Σχήμα");
+                        ui.strong(s.sec_size_shape);
                         ui.add_space(6.0);
 
                         egui::Grid::new("size_grid")
                             .num_columns(2)
                             .spacing([12.0, 8.0])
                             .show(ui, |ui| {
-                                ui.label("Μέγεθος εικονιδίων:");
+                                ui.label(s.label_icon_size);
                                 ui.horizontal(|ui| {
                                     if ui.button(" − ").clicked() {
                                         self.config.icon_size =
@@ -1518,7 +1687,7 @@ impl RibbonApp {
                                 });
                                 ui.end_row();
 
-                                ui.label("Μεγέθυνση hover (iMac):");
+                                ui.label(s.label_magnification);
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut self.config.magnification, 1.0..=1.5)
@@ -1531,7 +1700,7 @@ impl RibbonApp {
                                 }
                                 ui.end_row();
 
-                                ui.label("Στρογγυλεμένες άκρες:");
+                                ui.label(s.label_corner_radius);
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut self.config.corner_radius, 6.0..=36.0)
@@ -1544,7 +1713,7 @@ impl RibbonApp {
                                 }
                                 ui.end_row();
 
-                                ui.label("Απόσταση από την άκρη:");
+                                ui.label(s.label_edge_margin);
                                 if ui
                                     .add(
                                         egui::Slider::new(
@@ -1562,13 +1731,7 @@ impl RibbonApp {
                             });
 
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Συμβουλή: Κρατήστε Ctrl + ροδέλα ποντικιού πάνω στο Ribbon για άμεση αυξομείωση μεγέθους.",
-                            )
-                            .small()
-                            .weak(),
-                        );
+                        ui.label(egui::RichText::new(s.ctrl_scroll_hint).small().weak());
                     });
 
                 ui.add_space(10.0);
@@ -1578,11 +1741,11 @@ impl RibbonApp {
                     .inner_margin(egui::Margin::same(12))
                     .corner_radius(CornerRadius::same(10))
                     .show(ui, |ui| {
-                        ui.strong("Θέμα & Παραμετροποίηση Χρωμάτων");
+                        ui.strong(s.sec_theme_colors);
                         ui.add_space(6.0);
 
                         ui.horizontal(|ui| {
-                            ui.label("Λειτουργία:");
+                            ui.label(s.label_mode);
                             if ui
                                 .selectable_label(
                                     self.config.theme_mode == ThemeMode::Dark,
@@ -1606,7 +1769,7 @@ impl RibbonApp {
                         });
 
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Έτοιμα προφίλ χρωμάτων:").small().weak());
+                        ui.label(egui::RichText::new(s.label_presets).small().weak());
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("macOS Dark").clicked() {
                                 self.config.theme_mode = ThemeMode::Dark;
@@ -1637,8 +1800,8 @@ impl RibbonApp {
 
                         ui.add_space(10.0);
                         let mode_label = match self.config.theme_mode {
-                            ThemeMode::Dark => "Χρώματα για Dark Mode:",
-                            ThemeMode::Light => "Χρώματα για Light Mode:",
+                            ThemeMode::Dark => s.label_colors_dark,
+                            ThemeMode::Light => s.label_colors_light,
                         };
                         ui.label(mode_label);
                         ui.add_space(4.0);
@@ -1648,7 +1811,7 @@ impl RibbonApp {
                             .num_columns(2)
                             .spacing([14.0, 8.0])
                             .show(ui, |ui| {
-                                ui.label("Αδιαφάνεια φόντου:");
+                                ui.label(s.label_opacity);
                                 let mut opacity_pct = (pal.dock_bg[3] as f32 / 255.0) * 100.0;
                                 if ui
                                     .add(
@@ -1663,25 +1826,25 @@ impl RibbonApp {
                                 }
                                 ui.end_row();
 
-                                if color_row(ui, "Χρώμα φόντου Ribbon:", &mut pal.dock_bg) {
+                                if color_row(ui, s.label_dock_bg, &mut pal.dock_bg) {
                                     changed = true;
                                 }
-                                if color_row(ui, "Χρώμα έμφασης (Accent):", &mut pal.accent) {
+                                if color_row(ui, s.label_accent, &mut pal.accent) {
                                     changed = true;
                                 }
-                                if color_row(ui, "Εικονίδια ελέγχου:", &mut pal.control_icon) {
+                                if color_row(ui, s.label_control_icons, &mut pal.control_icon) {
                                     changed = true;
                                 }
-                                if color_row(ui, "Φόντο ετικέτας (Tooltip):", &mut pal.tooltip_bg) {
+                                if color_row(ui, s.label_tooltip_bg, &mut pal.tooltip_bg) {
                                     changed = true;
                                 }
-                                if color_row(ui, "Κείμενο ετικέτας:", &mut pal.tooltip_text) {
+                                if color_row(ui, s.label_tooltip_text, &mut pal.tooltip_text) {
                                     changed = true;
                                 }
                             });
 
                         ui.add_space(8.0);
-                        if ui.button("Επαναφορά προεπιλεγμένων χρωμάτων").clicked() {
+                        if ui.button(s.btn_reset_colors).clicked() {
                             match self.config.theme_mode {
                                 ThemeMode::Dark => {
                                     self.config.dark_palette = ThemePalette::default_dark();

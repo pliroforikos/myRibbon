@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language};
 use serde::{Deserialize, Serialize};
 use std::fs;
 #[cfg(not(windows))]
@@ -17,12 +18,13 @@ impl DockEdge {
         matches!(self, DockEdge::Bottom | DockEdge::Top)
     }
 
-    pub fn label_gr(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let s = i18n::tr(lang);
         match self {
-            DockEdge::Bottom => "Κάτω",
-            DockEdge::Top => "Επάνω",
-            DockEdge::Left => "Αριστερά",
-            DockEdge::Right => "Δεξιά",
+            DockEdge::Bottom => s.edge_bottom,
+            DockEdge::Top => s.edge_top,
+            DockEdge::Left => s.edge_left,
+            DockEdge::Right => s.edge_right,
         }
     }
 }
@@ -125,6 +127,14 @@ pub struct AppEntry {
     pub is_separator: bool,
 }
 
+fn default_language() -> Language {
+    i18n::detect_system_language()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub apps: Vec<AppEntry>,
@@ -138,6 +148,10 @@ pub struct AppConfig {
     pub light_palette: ThemePalette,
     pub always_on_top: bool,
     pub show_labels_on_hover: bool,
+    #[serde(default = "default_language")]
+    pub language: Language,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub next_id: u64,
 }
 
@@ -157,6 +171,8 @@ impl Default for AppConfig {
             light_palette: ThemePalette::default_light(),
             always_on_top: true,
             show_labels_on_hover: true,
+            language: default_language(),
+            auto_check_updates: true,
             next_id,
         }
     }

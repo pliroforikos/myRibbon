@@ -2,7 +2,9 @@
 
 mod app;
 mod config;
+mod i18n;
 mod icons;
+mod updater;
 mod win_shell;
 
 use app::RibbonApp;
