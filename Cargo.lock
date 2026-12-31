@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "my_ribbon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "dirs",
  "eframe",
@@ -1749,6 +1749,7 @@ dependencies = [
  "ureq",
  "windows",
  "windows-core",
+ "winit",
  "winresource",
 ]
 

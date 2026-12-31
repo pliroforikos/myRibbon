@@ -657,6 +657,7 @@ mod win_impl {
         Ok(done)
     }
 
+    #[allow(dead_code)]
     pub fn get_cursor_pos() -> Option<(i32, i32)> {
         let mut pt = POINT::default();
         unsafe {
@@ -1788,6 +1789,7 @@ mod win_impl {
             .spawn();
     }
 
+    #[allow(dead_code)]
     pub fn get_cursor_pos() -> Option<(i32, i32)> {
         let out = Command::new("xdotool")
             .args(["getmouselocation", "--shell"])
@@ -1836,6 +1838,7 @@ mod win_impl {
         None
     }
 
+    #[allow(dead_code)]
     pub fn get_monitor_work_area_at(_x: i32, _y: i32) -> MonitorWorkArea {
         query_x11_work_area().unwrap_or(MonitorWorkArea {
             left: 0,

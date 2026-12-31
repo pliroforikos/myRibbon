@@ -66,8 +66,22 @@ pub struct RibbonApp {
 
     // Drag-to-edge state
     dragging: bool,
+    #[cfg(windows)]
     drag_grab_offset: Vec2,
+    #[cfg(windows)]
     drag_snap_target: Option<DockEdge>,
+    #[cfg(not(windows))]
+    linux_drag_armed: Option<Instant>,
+    #[cfg(not(windows))]
+    linux_drag_start_pos: Option<Pos2>,
+    #[cfg(not(windows))]
+    linux_drag_last_pos: Option<Pos2>,
+    #[cfg(not(windows))]
+    linux_drag_last_move: Option<Instant>,
+    #[cfg(not(windows))]
+    linux_drag_started_at: Option<Instant>,
+    #[cfg(not(windows))]
+    linux_reposition_until: Option<Instant>,
     active_monitor: MonitorWorkArea,
 
     // Window sync state
@@ -99,8 +113,22 @@ impl RibbonApp {
             fan_open: false,
             fan_progress: 0.0,
             dragging: false,
+            #[cfg(windows)]
             drag_grab_offset: Vec2::ZERO,
+            #[cfg(windows)]
             drag_snap_target: None,
+            #[cfg(not(windows))]
+            linux_drag_armed: None,
+            #[cfg(not(windows))]
+            linux_drag_start_pos: None,
+            #[cfg(not(windows))]
+            linux_drag_last_pos: None,
+            #[cfg(not(windows))]
+            linux_drag_last_move: None,
+            #[cfg(not(windows))]
+            linux_drag_started_at: None,
+            #[cfg(not(windows))]
+            linux_reposition_until: None,
             active_monitor: primary,
             last_applied_size: None,
             last_applied_pos: None,
@@ -125,6 +153,12 @@ impl RibbonApp {
 
     pub fn initial_window_size(config: &AppConfig) -> Vec2 {
         compute_dock_geometry(config, false).window_size
+    }
+
+    pub fn initial_window_position(config: &AppConfig) -> Pos2 {
+        let primary = win_shell::get_primary_monitor_work_area();
+        let geom = compute_dock_geometry(config, false);
+        compute_docked_outer_position(primary, config.edge, config.margin_from_edge, &geom, 1.0)
     }
 
     fn save_config(&mut self) {
@@ -172,7 +206,7 @@ impl RibbonApp {
                 if self.active_monitor.right == 1920 && self.active_monitor.bottom == 1040 {
                     self.active_monitor = MonitorWorkArea {
                         left: 0,
-                        top: 0,
+                        top: (32.0 * ppp).round() as i32,
                         right: (mon_size.x * ppp).round() as i32,
                         bottom: (mon_size.y * ppp).round() as i32,
                     };
@@ -193,7 +227,34 @@ impl RibbonApp {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target_pos));
                 self.last_applied_pos = Some(target_pos);
             }
+            #[cfg(not(windows))]
+            {
+                // GNOME Mutter / XWayland sometimes ignores pre-map OuterPosition;
+                // retry briefly after mapping until the window lands at `target_pos`.
+                self.linux_reposition_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(500));
+            }
             self.needs_reposition = false;
+        }
+
+        #[cfg(not(windows))]
+        if let Some(deadline) = self.linux_reposition_until {
+            let dragging_linux =
+                self.linux_drag_armed.is_some() || self.linux_drag_started_at.is_some();
+            if dragging_linux || Instant::now() > deadline {
+                self.linux_reposition_until = None;
+            } else if let Some(target_pos) = self.last_applied_pos {
+                if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                    if (outer.min - target_pos).length() > 4.0 {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target_pos));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(45));
+                    } else {
+                        self.linux_reposition_until = None;
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(45));
+                }
+            }
         }
     }
 
@@ -249,6 +310,7 @@ impl RibbonApp {
         }
     }
 
+    #[cfg(windows)]
     fn update_drag_to_edge(&mut self, ctx: &egui::Context, geom: &DockGeometry) {
         if !self.dragging {
             return;
@@ -306,6 +368,103 @@ impl RibbonApp {
             ctx.request_repaint();
             let _ = geom;
         }
+    }
+
+    #[cfg(not(windows))]
+    fn update_drag_to_edge(&mut self, ctx: &egui::Context, geom: &DockGeometry) {
+        // 1. Complete deferred StartDrag once the window gains focus
+        // (egui-winit silently drops ViewportCommand::StartDrag if !window.has_focus())
+        if let Some(armed_at) = self.linux_drag_armed {
+            let (focused, primary_down) = ctx.input(|i| {
+                (
+                    i.viewport().focused.unwrap_or(false),
+                    i.pointer.primary_down(),
+                )
+            });
+            if !primary_down && armed_at.elapsed() > std::time::Duration::from_millis(80) {
+                self.linux_drag_armed = None;
+            } else if focused {
+                self.linux_drag_armed = None;
+                self.linux_reposition_until = None;
+                self.linux_drag_start_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+                self.linux_drag_last_pos = self.linux_drag_start_pos;
+                self.linux_drag_last_move = None;
+                self.linux_drag_started_at = Some(Instant::now());
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            } else if armed_at.elapsed() > std::time::Duration::from_millis(350) {
+                self.linux_drag_armed = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        // 2. Monitor X11/XWayland window movement after StartDrag to snap cleanly to the nearest screen edge
+        if let Some(started_at) = self.linux_drag_started_at {
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let cur_min = outer.min;
+                if self
+                    .linux_drag_last_pos
+                    .map(|p| (p - cur_min).length() > 1.5)
+                    .unwrap_or(true)
+                {
+                    self.linux_drag_last_pos = Some(cur_min);
+                    self.linux_drag_last_move = Some(Instant::now());
+                }
+
+                let moved_far = self
+                    .linux_drag_start_pos
+                    .map(|s| (s - cur_min).length() > 24.0)
+                    .unwrap_or(false);
+                let settled = self
+                    .linux_drag_last_move
+                    .map(|t| t.elapsed() > std::time::Duration::from_millis(240))
+                    .unwrap_or(false);
+                let primary_down = ctx.input(|i| i.pointer.primary_down());
+
+                if moved_far && settled && !primary_down {
+                    self.linux_drag_started_at = None;
+                    let ppp = ctx.pixels_per_point().max(0.5);
+                    let mon = self.active_monitor;
+                    let cx = (outer.center().x * ppp).round() as i32;
+                    let cy = (outer.center().y * ppp).round() as i32;
+                    let w = mon.width().max(1) as f32;
+                    let h = mon.height().max(1) as f32;
+                    let dl = ((cx - mon.left) as f32 / w).max(0.0);
+                    let dr = ((mon.right - cx) as f32 / w).max(0.0);
+                    let dt = ((cy - mon.top) as f32 / h).max(0.0);
+                    let db = ((mon.bottom - cy) as f32 / h).max(0.0);
+
+                    let nearest = [
+                        (DockEdge::Top, dt),
+                        (DockEdge::Bottom, db),
+                        (DockEdge::Left, dl),
+                        (DockEdge::Right, dr),
+                    ]
+                    .into_iter()
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(e, _)| e)
+                    .unwrap_or(self.config.edge);
+
+                    if self.config.edge != nearest {
+                        self.config.edge = nearest;
+                        self.save_config();
+                    }
+                    self.last_applied_pos = None;
+                    self.needs_reposition = true;
+                    let fan_active = self.fan_open || self.fan_progress > 0.005;
+                    let next_geom = compute_dock_geometry(&self.config, fan_active);
+                    self.sync_window_geometry(ctx, &next_geom);
+                } else if started_at.elapsed() > std::time::Duration::from_secs(6) {
+                    self.linux_drag_started_at = None;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            } else if started_at.elapsed() > std::time::Duration::from_secs(1) {
+                // Pure Wayland (outer_rect unavailable): let compositor keep free drag position
+                self.linux_drag_started_at = None;
+            }
+        }
+        let _ = geom;
     }
 
     fn render_dock(&mut self, ctx: &egui::Context) {
@@ -410,17 +569,48 @@ impl RibbonApp {
                     hovered_tooltip = Some((s.drop_here_hint.to_string(), pill_rect.center()));
                 }
 
-                // Drag interaction ONLY on the dedicated drag grip (6 dots) so clicking icons never triggers accidental drag!
+                // Generous drag grip covering the entire grip end of the pill (plus divider strip)
+                // so grabbing to move the dock is effortless without stealing clicks from app icons.
+                let grip_hit_rect = if self.config.edge.is_horizontal() {
+                    Rect::from_min_max(
+                        pill_rect.min,
+                        Pos2::new(
+                            (geom.apps_origin.x - 2.0).max(geom.grip_rect.right() + 4.0),
+                            pill_rect.bottom(),
+                        ),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        pill_rect.min,
+                        Pos2::new(
+                            pill_rect.right(),
+                            (geom.apps_origin.y - 2.0).max(geom.grip_rect.bottom() + 4.0),
+                        ),
+                    )
+                };
                 let grip_resp = ui.interact(
-                    geom.grip_rect.expand(4.0),
+                    grip_hit_rect,
                     egui::Id::new("dock_drag_grip"),
                     Sense::click_and_drag(),
                 );
 
-                if grip_resp.hovered() || self.dragging {
+                let divider_hit_rect =
+                    Rect::from_two_pos(geom.divider_a, geom.divider_b).expand(7.0);
+                let div_drag_resp = ui.interact(
+                    divider_hit_rect,
+                    egui::Id::new("dock_divider_drag"),
+                    Sense::drag(),
+                );
+
+                let any_grip_hovered = grip_resp.hovered() || div_drag_resp.hovered();
+                if any_grip_hovered || self.dragging {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
-                if grip_resp.drag_started() {
+
+                #[cfg(windows)]
+                if grip_resp.drag_started_by(egui::PointerButton::Primary)
+                    || div_drag_resp.drag_started_by(egui::PointerButton::Primary)
+                {
                     if win_shell::get_cursor_pos().is_some() {
                         self.dragging = true;
                         if let Some(ptr) = ctx.pointer_interact_pos() {
@@ -429,11 +619,40 @@ impl RibbonApp {
                             self.drag_grab_offset = pill_rect.center().to_vec2();
                         }
                     } else {
-                        // Wayland fallback where global cursor position isn't exposed
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                 }
-                if !self.mouse_passthrough && grip_resp.hovered() && !self.dragging {
+
+                #[cfg(not(windows))]
+                {
+                    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+                    let start_native_drag = (primary_pressed
+                        && (grip_resp.is_pointer_button_down_on()
+                            || div_drag_resp.is_pointer_button_down_on()))
+                        || grip_resp.drag_started_by(egui::PointerButton::Primary)
+                        || div_drag_resp.drag_started_by(egui::PointerButton::Primary);
+
+                    if start_native_drag {
+                        self.fan_open = false;
+                        self.linux_reposition_until = None;
+                        if ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
+                            self.linux_drag_armed = None;
+                            self.linux_drag_start_pos =
+                                ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+                            self.linux_drag_last_pos = self.linux_drag_start_pos;
+                            self.linux_drag_last_move = None;
+                            self.linux_drag_started_at = Some(Instant::now());
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        } else {
+                            // Focus first so egui-winit does not silently drop StartDrag
+                            ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            self.linux_drag_armed = Some(Instant::now());
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+
+                if !self.mouse_passthrough && any_grip_hovered && !self.dragging {
                     hovered_tooltip = Some((s.drag_to_edge_tip.to_string(), geom.grip_rect.center()));
                 }
 

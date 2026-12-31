@@ -33,6 +33,7 @@ fn main() -> eframe::Result<()> {
 
     let cfg = AppConfig::load();
     let initial_size = RibbonApp::initial_window_size(&cfg);
+    let initial_pos = RibbonApp::initial_window_position(&cfg);
     let level = if cfg.always_on_top {
         WindowLevel::AlwaysOnTop
     } else {
@@ -42,6 +43,7 @@ fn main() -> eframe::Result<()> {
     let viewport = ViewportBuilder::default()
         .with_title("myRibbon")
         .with_inner_size(initial_size)
+        .with_position(initial_pos)
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
@@ -49,10 +51,33 @@ fn main() -> eframe::Result<()> {
         .with_window_level(level)
         .with_icon(icons::generate_window_icon());
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+
+    // On Linux (e.g. Ubuntu GNOME Wayland), native Wayland xdg-shell ignores
+    // window positioning (`OuterPosition`) and `AlwaysOnTop`, spawning docks in
+    // the center of the screen. Prefer X11/XWayland when `DISPLAY` is available
+    // (keeping `WAYLAND_DISPLAY` intact for launched child apps) unless the user
+    // explicitly sets `MY_RIBBON_WAYLAND=1`.
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        let has_display = std::env::var("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let force_wayland = std::env::var("MY_RIBBON_WAYLAND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if has_display && !force_wayland {
+            native_options.event_loop_builder = Some(Box::new(|builder| {
+                builder.with_x11();
+            }));
+        }
+    }
+
+    let _ = &mut native_options;
 
     eframe::run_native(
         "myRibbon",
