@@ -34,21 +34,21 @@
 ## Installation
 
 ### Windows
-Download and run `myRibbon-Setup-0.2.2.exe` from [Releases](https://github.com/pliroforikos/myRibbon/releases).
+Download and run `myRibbon-Setup-0.2.3.exe` from [Releases](https://github.com/pliroforikos/myRibbon/releases).
 
 ### Linux (Debian / Ubuntu / Mint / Pop!_OS)
-Download `myRibbon_0.2.2_amd64.deb` from [Releases](https://github.com/pliroforikos/myRibbon/releases) and install:
+Download `myRibbon_0.2.3_amd64.deb` from [Releases](https://github.com/pliroforikos/myRibbon/releases) and install:
 
 ```bash
-sudo apt install ./myRibbon_0.2.2_amd64.deb
+sudo apt install ./myRibbon_0.2.3_amd64.deb
 ```
 
 ### Linux (Any Distribution — Portable `.tar.gz`)
-Download `myRibbon-linux-x86_64-0.2.2.tar.gz` from [Releases](https://github.com/pliroforikos/myRibbon/releases):
+Download `myRibbon-linux-x86_64-0.2.3.tar.gz` from [Releases](https://github.com/pliroforikos/myRibbon/releases):
 
 ```bash
-tar -xzf myRibbon-linux-x86_64-0.2.2.tar.gz
-cd myRibbon-linux-x86_64-0.2.2
+tar -xzf myRibbon-linux-x86_64-0.2.3.tar.gz
+cd myRibbon-linux-x86_64-0.2.3
 ./install.sh            # or ./install.sh --autostart
 ```
 

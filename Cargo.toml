@@ -1,6 +1,6 @@
 [package]
 name = "my_ribbon"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "A macOS/iMac-style customizable application launcher dock for Windows and Linux, built in Rust"
 

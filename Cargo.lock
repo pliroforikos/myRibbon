@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "my_ribbon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "dirs",
  "eframe",

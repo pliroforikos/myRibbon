@@ -26,7 +26,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Prokopis <37191269+pliroforikos@users.noreply.github.com>
-Depends: libc6, libgl1 | libgl1-mesa-glx, libgtk-3-0, libxkbcommon0, xdg-utils
+Depends: libc6, libgl1 | libgl1-mesa-glx, libgtk-3-0, libxkbcommon0, libxkbcommon-x11-0, xdg-utils
 Recommends: xdotool, x11-utils
 Description: macOS/iMac-style customizable application launcher dock
  A lightweight, borderless, semi-transparent application launcher dock

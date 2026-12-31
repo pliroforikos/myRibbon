@@ -58,9 +58,10 @@ fn main() -> eframe::Result<()> {
 
     // On Linux (e.g. Ubuntu GNOME Wayland), native Wayland xdg-shell ignores
     // window positioning (`OuterPosition`) and `AlwaysOnTop`, spawning docks in
-    // the center of the screen. Prefer X11/XWayland when `DISPLAY` is available
-    // (keeping `WAYLAND_DISPLAY` intact for launched child apps) unless the user
-    // explicitly sets `MY_RIBBON_WAYLAND=1`.
+    // the center of the screen. Prefer X11/XWayland when `DISPLAY` AND
+    // `libxkbcommon-x11.so` are available (keeping `WAYLAND_DISPLAY` intact for
+    // launched child apps), falling back cleanly to Wayland if `libxkbcommon-x11`
+    // is missing or `MY_RIBBON_WAYLAND=1` is set.
     #[cfg(target_os = "linux")]
     {
         use winit::platform::x11::EventLoopBuilderExtX11 as _;
@@ -70,7 +71,7 @@ fn main() -> eframe::Result<()> {
         let force_wayland = std::env::var("MY_RIBBON_WAYLAND")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        if has_display && !force_wayland {
+        if has_display && !force_wayland && has_libxkbcommon_x11() {
             native_options.event_loop_builder = Some(Box::new(|builder| {
                 builder.with_x11();
             }));
@@ -96,6 +97,30 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(RibbonApp::new(cfg)))
         }),
     )
+}
+
+#[cfg(target_os = "linux")]
+fn has_libxkbcommon_x11() -> bool {
+    for dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/lib64",
+        "/lib",
+    ] {
+        let p = std::path::Path::new(dir);
+        if p.join("libxkbcommon-x11.so.0").exists() || p.join("libxkbcommon-x11.so").exists() {
+            return true;
+        }
+    }
+    std::process::Command::new("ldconfig")
+        .arg("-p")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("libxkbcommon-x11.so"))
+        .unwrap_or(false)
 }
 
 /// Load a system UI font with full Greek + Latin + symbols support.
