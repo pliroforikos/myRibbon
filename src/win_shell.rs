@@ -1,11 +1,96 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 static DROPPED_PATHS_QUEUE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static DRAG_HOVERING: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_REGIONS: OnceLock<Mutex<InteractiveRegions>> = OnceLock::new();
+static WANT_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static PASSTHROUGH_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScreenRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl ScreenRect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScreenCircle {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+}
+
+impl ScreenCircle {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let dx = x - self.cx;
+        let dy = y - self.cy;
+        dx * dx + dy * dy <= self.radius * self.radius
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractiveRegions {
+    /// Physical screen rectangles that capture mouse/scroll/drop events.
+    pub rects: Vec<ScreenRect>,
+    /// Physical screen circles (open fan-out buttons & bridge).
+    pub circles: Vec<ScreenCircle>,
+    /// Keep window interactive regardless of cursor position (e.g. while dragging).
+    pub force_interactive: bool,
+}
+
+impl Default for InteractiveRegions {
+    fn default() -> Self {
+        Self {
+            rects: Vec::new(),
+            circles: Vec::new(),
+            force_interactive: true,
+        }
+    }
+}
+
+impl InteractiveRegions {
+    pub fn should_capture(&self, x: f32, y: f32) -> bool {
+        if self.force_interactive {
+            return true;
+        }
+        self.rects.iter().any(|r| r.contains(x, y))
+            || self.circles.iter().any(|c| c.contains(x, y))
+    }
+}
+
+pub fn wants_mouse_passthrough() -> bool {
+    WANT_PASSTHROUGH.load(Ordering::Acquire)
+}
+
+pub fn update_interactive_regions(regions: InteractiveRegions) {
+    let lock = INTERACTIVE_REGIONS.get_or_init(|| Mutex::new(InteractiveRegions::default()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = regions;
+    }
+    #[cfg(windows)]
+    {
+        if let Some((cx, cy)) = get_cursor_pos() {
+            let inside = DRAG_HOVERING.load(Ordering::Acquire)
+                || lock
+                    .lock()
+                    .map(|g| g.should_capture(cx as f32, cy as f32))
+                    .unwrap_or(true);
+            WANT_PASSTHROUGH.store(!inside, Ordering::Release);
+        }
+    }
+}
 
 pub fn is_native_drag_hovering() -> bool {
     DRAG_HOVERING.load(Ordering::Acquire)
@@ -62,9 +147,9 @@ mod win_impl {
         BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromPoint, GetMonitorInfoW,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP,
+        HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -99,7 +184,7 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyMenu, DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow,
-        GetMessageW, GetWindowThreadProcessId, HMENU, IsWindowVisible, MSG, MSGFLT_ALLOW,
+        GetMessageW, GetWindowThreadProcessId, HMENU, IsWindow, IsWindowVisible, MSG, MSGFLT_ALLOW,
         PostMessageW, RegisterClassW, SW_SHOWNORMAL,
         SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
         TrackPopupMenuEx, TranslateMessage, WM_COPYDATA, WM_DRAWITEM, WM_DROPFILES,
@@ -1232,11 +1317,75 @@ mod win_impl {
         }
     }
 
-    /// Install our COM-compliant `IDropTarget` on the main eframe Win32 HWND.
+    /// Returns the exact physical screen coordinates of the main window's client-area top-left (0, 0).
+    pub fn get_client_origin() -> Option<(i32, i32)> {
+        let raw = MAIN_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            if ClientToScreen(hwnd, &mut pt).as_bool() {
+                Some((pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn start_passthrough_watcher(hwnd_raw: isize, egui_ctx: egui::Context) {
+        if PASSTHROUGH_WATCHER_STARTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        std::thread::Builder::new()
+            .name("win-clickthrough-watcher".to_string())
+            .spawn(move || {
+                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                loop {
+                    std::thread::sleep(Duration::from_millis(12));
+                    if !unsafe { IsWindow(hwnd).as_bool() } {
+                        break;
+                    }
+                    let Some((cx, cy)) = get_cursor_pos() else {
+                        continue;
+                    };
+                    let inside = if DRAG_HOVERING.load(Ordering::Acquire) {
+                        true
+                    } else if let Some(lock) = INTERACTIVE_REGIONS.get() {
+                        lock.lock()
+                            .map(|g| g.should_capture(cx as f32, cy as f32))
+                            .unwrap_or(true)
+                    } else {
+                        true
+                    };
+
+                    let want_pass = !inside;
+                    let prev = WANT_PASSTHROUGH.swap(want_pass, Ordering::AcqRel);
+                    if prev != want_pass {
+                        egui_ctx.request_repaint();
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Install our COM-compliant `IDropTarget` on the main eframe Win32 HWND
+    /// and start the transparent click-through hit-region watcher.
     pub fn install_native_drop_target(hwnd_raw: isize, egui_ctx: egui::Context) {
         if hwnd_raw == 0 {
             return;
         }
+        MAIN_HWND.store(hwnd_raw, Ordering::Release);
+        start_passthrough_watcher(hwnd_raw, egui_ctx.clone());
+
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         unsafe {
             let _ = OleInitialize(None);
@@ -1843,10 +1992,49 @@ mod win_impl {
     }
 
     #[allow(dead_code)]
+    pub fn get_client_origin() -> Option<(i32, i32)> {
+        None
+    }
+
+    #[allow(dead_code)]
     pub fn show_windows_context_menu(_path: &str) {}
 
     #[allow(dead_code)]
     pub fn install_native_drop_target(_hwnd_raw: isize, _egui_ctx: egui::Context) {}
+}
+
+#[cfg(test)]
+mod hit_region_tests {
+    use super::*;
+
+    #[test]
+    fn interactive_regions_click_through_above_pill() {
+        let regions = InteractiveRegions {
+            rects: vec![ScreenRect {
+                left: 500.0,
+                top: 960.0,
+                right: 1420.0,
+                bottom: 1030.0,
+            }],
+            circles: vec![ScreenCircle {
+                cx: 1470.0,
+                cy: 935.0,
+                radius: 21.0,
+            }],
+            force_interactive: false,
+        };
+
+        // Inside visible dock pill -> interactive
+        assert!(regions.should_capture(900.0, 995.0));
+        // Transparent headroom directly above icons -> click-through!
+        assert!(!regions.should_capture(900.0, 920.0));
+        // Transparent side margin -> click-through!
+        assert!(!regions.should_capture(470.0, 995.0));
+        // Open fan button -> interactive!
+        assert!(regions.should_capture(1470.0, 935.0));
+        // Empty space next to fan button -> click-through!
+        assert!(!regions.should_capture(1470.0, 890.0));
+    }
 }
 
 pub use win_impl::*;

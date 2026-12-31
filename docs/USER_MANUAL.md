@@ -15,7 +15,7 @@
 ## 1. Εγκατάσταση
 
 ### Windows
-1. Κατεβάστε το αρχείο `myRibbon-Setup-0.2.0.exe` από τη σελίδα [Releases](https://github.com/pliroforikos/myRibbon/releases).
+1. Κατεβάστε το αρχείο `myRibbon-Setup-0.2.1.exe` από τη σελίδα [Releases](https://github.com/pliroforikos/myRibbon/releases).
 2. Εκτελέστε τον οδηγό εγκατάστασης.
 3. Προαιρετικά επιλέξτε:
    - **Εικονίδιο στην Επιφάνεια Εργασίας**
@@ -23,13 +23,13 @@
 
 ### Linux (Ubuntu / Debian / Mint / Pop!_OS)
 ```bash
-sudo apt install ./myRibbon_0.2.0_amd64.deb
+sudo apt install ./myRibbon_0.2.1_amd64.deb
 ```
 
 ### Linux (Οποιαδήποτε διανομή — Portable `.tar.gz`)
 ```bash
-tar -xzf myRibbon-linux-x86_64-0.2.0.tar.gz
-cd myRibbon-linux-x86_64-0.2.0
+tar -xzf myRibbon-linux-x86_64-0.2.1.tar.gz
+cd myRibbon-linux-x86_64-0.2.1
 ./install.sh            # ή ./install.sh --autostart
 ```
 

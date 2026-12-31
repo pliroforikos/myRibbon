@@ -4,7 +4,7 @@ use crate::config::{
 use crate::i18n::{self, Language};
 use crate::icons::{self, IconCache};
 use crate::updater::{self, UpdateState};
-use crate::win_shell::{self, MonitorWorkArea};
+use crate::win_shell::{self, InteractiveRegions, MonitorWorkArea, ScreenCircle, ScreenRect};
 use egui::{
     Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId, WindowLevel,
@@ -74,6 +74,7 @@ pub struct RibbonApp {
     last_applied_size: Option<Vec2>,
     last_applied_pos: Option<Pos2>,
     last_applied_top: Option<bool>,
+    mouse_passthrough: bool,
     needs_reposition: bool,
 
     // Secondary manager window (Icon Editor & Appearance Settings)
@@ -104,6 +105,7 @@ impl RibbonApp {
             last_applied_size: None,
             last_applied_pos: None,
             last_applied_top: None,
+            mouse_passthrough: false,
             needs_reposition: true,
             manager_open: false,
             manager_tab: ManagerTab::Icons,
@@ -350,6 +352,21 @@ impl RibbonApp {
         self.handle_dropped_files(ctx);
         self.handle_ctrl_scroll_resize(ctx);
 
+        let drag_hovering = win_shell::is_native_drag_hovering()
+            || ctx.input(|i| !i.raw.hovered_files.is_empty());
+
+        // Apply transparent click-through when cursor is outside visible dock pill & open fan buttons
+        let want_passthrough =
+            !self.dragging && !drag_hovering && win_shell::wants_mouse_passthrough();
+        if self.mouse_passthrough != want_passthrough {
+            self.mouse_passthrough = want_passthrough;
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(want_passthrough));
+            if want_passthrough {
+                // Smoothly finish shrinking magnified icons back to rest
+                animating = true;
+            }
+        }
+
         let palette = self.config.active_palette().clone();
         let dock_bg = rgba_to_color32(palette.dock_bg);
         let accent = rgba_to_color32(palette.accent);
@@ -359,6 +376,8 @@ impl RibbonApp {
         let tooltip_text = rgba_to_color32(palette.tooltip_text);
 
         let mut hovered_tooltip: Option<(String, Pos2)> = None;
+        let mut interactive_rects: Vec<Rect> = vec![geom.pill_rect.expand(3.0)];
+        let mut interactive_circles: Vec<(Pos2, f32)> = Vec::new();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
@@ -374,8 +393,6 @@ impl RibbonApp {
                 painter.rect_filled(pill_rect, CornerRadius::same(cr), dock_bg);
 
                 // Visual drop-zone highlight whenever a file/shortcut is dragged over the Ribbon!
-                let drag_hovering = win_shell::is_native_drag_hovering()
-                    || ctx.input(|i| !i.raw.hovered_files.is_empty());
                 if drag_hovering {
                     let drop_tint = Color32::from_rgba_unmultiplied(
                         accent.r(),
@@ -416,7 +433,7 @@ impl RibbonApp {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                 }
-                if grip_resp.hovered() && !self.dragging {
+                if !self.mouse_passthrough && grip_resp.hovered() && !self.dragging {
                     hovered_tooltip = Some((s.drag_to_edge_tip.to_string(), geom.grip_rect.center()));
                 }
 
@@ -448,7 +465,11 @@ impl RibbonApp {
                 let horizontal = self.config.edge.is_horizontal();
                 let icon_size = self.config.icon_size;
                 let max_mag = self.config.magnification;
-                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                let pointer_pos = if self.mouse_passthrough {
+                    None
+                } else {
+                    ctx.input(|i| i.pointer.hover_pos())
+                };
 
                 let app_ids: Vec<u64> = self
                     .config
@@ -641,7 +662,11 @@ impl RibbonApp {
                             Sense::click(),
                         );
 
-                        if resp.hovered() {
+                        if !self.mouse_passthrough && (resp.hovered() || scale > 1.04) {
+                            interactive_rects.push(draw_rect.expand(2.0));
+                        }
+
+                        if !self.mouse_passthrough && resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             if self.config.show_labels_on_hover {
                                 hovered_tooltip = Some((app.name.clone(), draw_center));
@@ -791,6 +816,12 @@ impl RibbonApp {
                         let center = gear_center + offset;
                         let brect = Rect::from_center_size(center, Vec2::splat(btn_d));
 
+                        if self.fan_open && self.fan_progress > 0.05 {
+                            interactive_circles.push((center, btn_r + 6.0));
+                            // Smooth bridge from gear button to each petal so cursor never drops through a gap
+                            interactive_circles.push((gear_center.lerp(center, 0.5), btn_r + 6.0));
+                        }
+
                         let resp = ui.interact(
                             brect,
                             egui::Id::new(("dock_fan_btn", i)),
@@ -938,7 +969,7 @@ impl RibbonApp {
                     painter.circle_filled(badge_pos, 4.2, Color32::from_rgb(16, 185, 129));
                 }
 
-                if gear_resp.hovered() {
+                if !self.mouse_passthrough && gear_resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     if !self.fan_open {
                         let tip = if has_update_available {
@@ -955,7 +986,7 @@ impl RibbonApp {
                     animating = true;
                 }
 
-                if !self.dragging {
+                if !self.dragging && !self.mouse_passthrough {
                     if let Some((label, anchor)) = hovered_tooltip {
                     // ========================================================
                     // Crisp Floating macOS Tooltip Pill
@@ -1051,6 +1082,46 @@ impl RibbonApp {
             });
 
         self.update_drag_to_edge(ctx, &geom);
+
+        // Publish exact physical screen interactive regions for the Win32 click-through watcher
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let origin = win_shell::get_client_origin()
+            .map(|(x, y)| Pos2::new(x as f32, y as f32))
+            .or_else(|| self.last_applied_pos.map(|p| Pos2::new(p.x * ppp, p.y * ppp)));
+
+        if let Some(orig) = origin {
+            let rects = interactive_rects
+                .into_iter()
+                .map(|r| ScreenRect {
+                    left: orig.x + r.left() * ppp,
+                    top: orig.y + r.top() * ppp,
+                    right: orig.x + r.right() * ppp,
+                    bottom: orig.y + r.bottom() * ppp,
+                })
+                .collect();
+            let circles = interactive_circles
+                .into_iter()
+                .map(|(c, r)| ScreenCircle {
+                    cx: orig.x + c.x * ppp,
+                    cy: orig.y + c.y * ppp,
+                    radius: r * ppp,
+                })
+                .collect();
+
+            win_shell::update_interactive_regions(InteractiveRegions {
+                rects,
+                circles,
+                force_interactive: self.dragging || drag_hovering,
+            });
+
+            // Sync immediately if regions shifted under the cursor (e.g. after resize/move/fan toggle)
+            let updated_pass =
+                !self.dragging && !drag_hovering && win_shell::wants_mouse_passthrough();
+            if self.mouse_passthrough != updated_pass {
+                self.mouse_passthrough = updated_pass;
+                ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(updated_pass));
+            }
+        }
 
         if animating {
             ctx.request_repaint();
